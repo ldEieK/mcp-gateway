@@ -116,10 +116,10 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [pendingHref, setPendingHref] = useState<string | null>(null)
   const [serverOnline, setServerOnline] = useState<"checking" | "online" | "offline">("online")
-  const [hasToken, setHasToken] = useState(false)
 
   // Global persistent background task indicator & quick drawer
   const [recentTasks, setRecentTasks] = useState<BackgroundTask[]>([])
+  const [tasksLoading, setTasksLoading] = useState(true)
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false)
   const [selectedTask, setSelectedTask] = useState<BackgroundTask | null>(null)
 
@@ -163,6 +163,8 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
         }
       } catch {
         if (!cancelled) setServerOnline("offline")
+      } finally {
+        if (!cancelled) setTasksLoading(false)
       }
     }
     fetchTasks()
@@ -202,7 +204,6 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
 
   useEffect(() => {
     if (!mobileMenuOpen) return
-    setHasToken(Boolean(getSavedAdminToken()))
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setMobileMenuOpen(false)
     }
@@ -215,10 +216,15 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
     setMobileMenuOpen(false)
   }
 
-  const handleLockConsole = () => {
+  const handleLockConsole = async () => {
+    try {
+      await adminApi.logout()
+    } catch {
+      // ignore network errors during logout
+    }
     setSavedAdminToken("")
     setMobileMenuOpen(false)
-    window.location.reload()
+    window.dispatchEvent(new CustomEvent("mcp-gateway:logout"))
   }
 
   return (
@@ -394,6 +400,35 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
                 </Button>
               </Link>
             )}
+
+            {mounted ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="glass-circle"
+                    size="icon-lg"
+                    onClick={handleLockConsole}
+                    aria-label="退出管理员登录"
+                    className="w-9 h-9 sm:w-10 sm:h-10 text-white/75 hover:text-red-300"
+                  >
+                    <LogOut className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  <p>退出管理员登录</p>
+                </TooltipContent>
+              </Tooltip>
+            ) : (
+              <Button
+                variant="glass-circle"
+                size="icon-lg"
+                onClick={handleLockConsole}
+                aria-label="退出管理员登录"
+                className="w-9 h-9 sm:w-10 sm:h-10"
+              >
+                <LogOut className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+              </Button>
+            )}
           </div>
         </div>
 
@@ -553,16 +588,14 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
                     </div>
                   </div>
 
-                  {hasToken && (
-                    <button
-                      type="button"
-                      onClick={handleLockConsole}
-                      title="退出并锁定控制台"
-                      className="w-8 h-8 rounded-lg text-white/45 hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0"
-                    >
-                      <LogOut className="w-4 h-4" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={handleLockConsole}
+                    title="退出管理员登录"
+                    className="w-8 h-8 rounded-lg text-white/55 hover:text-red-300 hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0"
+                  >
+                    <LogOut className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
             </aside>
@@ -592,7 +625,12 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
           </div>
         }
       >
-        {recentTasks.length === 0 ? (
+        {tasksLoading && recentTasks.length === 0 ? (
+          <div className="py-14 flex flex-col items-center justify-center gap-2.5 text-xs text-[var(--text-tertiary)]">
+            <Loader2 className="w-5 h-5 text-theme animate-spin" />
+            <span>正在加载任务列表...</span>
+          </div>
+        ) : recentTasks.length === 0 ? (
           <div className="py-10 text-center text-sm text-[var(--text-muted)]">
             暂无后台任务记录
           </div>

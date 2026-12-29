@@ -49,6 +49,7 @@ const EMPTY_FORM: UpsertBackendInput = {
 
 export default function BackendsPage() {
   const [backends, setBackends] = useState<McpBackend[]>([])
+  const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState("")
   const [filterHealth, setFilterHealth] = useState("全部")
   const [notice, setNotice] = useState<string | null>(null)
@@ -68,11 +69,14 @@ export default function BackendsPage() {
   const [keepAlias, setKeepAlias] = useState(true)
 
   const load = async () => {
+    setLoading(true)
     try {
       const list = await adminApi.listBackends()
       setBackends(list)
     } catch (e) {
       setNotice(`加载后端列表失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -280,10 +284,17 @@ export default function BackendsPage() {
           onSearchChange={setSearch}
           filterGroups={[{ label: "健康状态", options: ["全部", "健康", "异常/离线"] }]}
           onFilterSelect={setFilterHealth}
+          extraActions={
+            <GlassButton size="sm" onClick={load} disabled={loading}>
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新
+            </GlassButton>
+          }
           addButtonLabel="新增 MCP 后端"
           onAddClick={openCreate}
         >
           <DataTable
+            loading={loading}
+            loadingText="正在加载下游 MCP 后端列表..."
             emptyText="尚未接入任何下游 MCP Server，点击右上角「新增 MCP 后端」开始聚合"
             data={filtered.map((b) => ({ ...b, id: b.backend_id }))}
             columns={[

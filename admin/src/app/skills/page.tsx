@@ -35,6 +35,7 @@ import {
 
 export default function SkillsPage() {
   const [skills, setSkills] = useState<SkillRecord[]>([])
+  const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState("")
   const [sourceFilter, setSourceFilter] = useState("全部来源")
   const [notice, setNotice] = useState<string | null>(null)
@@ -68,11 +69,14 @@ export default function SkillsPage() {
   const [deleteAlsoVenv, setDeleteAlsoVenv] = useState(true)
 
   const load = async () => {
+    setLoading(true)
     try {
       const list = await adminApi.listSkills()
       setSkills(list)
     } catch (e) {
       setNotice(`加载技能库失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -251,10 +255,17 @@ export default function SkillsPage() {
             },
           ]}
           onFilterSelect={setSourceFilter}
+          extraActions={
+            <GlassButton size="sm" onClick={load} disabled={loading}>
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新
+            </GlassButton>
+          }
           addButtonLabel="导入技能包"
           onAddClick={() => setImportOpen(true)}
         >
           <DataTable
+            loading={loading}
+            loadingText="正在加载 Agent Skills 技能库..."
             emptyText="技能库为空，支持从本地文件夹、SKILL.md / ZIP 归档或 GitHub 仓库导入标准 Agent Skills"
             data={filtered.map((s) => ({ ...s, id: s.skill_id }))}
             onRowClick={openSkillDetail}

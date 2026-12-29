@@ -17,16 +17,20 @@ import {
   RotateCcw,
   Ban,
   Eye,
+  RefreshCw,
 } from "lucide-react"
 
 export default function TasksPage() {
   const [tasks, setTasks] = useState<BackgroundTask[]>([])
+  const [initialLoading, setInitialLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState("全部状态")
   const [selectedTask, setSelectedTask] = useState<BackgroundTask | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const load = async () => {
+  const load = async (manual = false) => {
+    if (manual) setRefreshing(true)
     try {
       const list = await adminApi.listTasks()
       setTasks(list)
@@ -36,18 +40,21 @@ export default function TasksPage() {
       }
     } catch (e) {
       setNotice(`读取任务列表失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setInitialLoading(false)
+      if (manual) setRefreshing(false)
     }
   }
 
   useEffect(() => {
-    load()
-    const timer = setInterval(load, 3000)
+    load(false)
+    const timer = setInterval(() => load(false), 3000)
     let es: EventSource | null = null
     try {
       const tok = getSavedAdminToken()
       const qs = tok ? `?token=${encodeURIComponent(tok)}` : ""
       es = new EventSource(`/api/admin/tasks/stream${qs}`)
-      es.addEventListener("task_update", () => load())
+      es.addEventListener("task_update", () => load(false))
     } catch {
       // fallback polling active
     }
@@ -116,8 +123,15 @@ export default function TasksPage() {
             },
           ]}
           onFilterSelect={setStatusFilter}
+          extraActions={
+            <GlassButton size="sm" onClick={() => load(true)} disabled={refreshing || initialLoading}>
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing || initialLoading ? "animate-spin" : ""}`} /> 刷新
+            </GlassButton>
+          }
         >
           <DataTable
+            loading={initialLoading || refreshing}
+            loadingText="正在加载持续性后台任务列表..."
             emptyText="暂无持续性后台任务记录"
             data={filtered}
             onRowClick={setSelectedTask}

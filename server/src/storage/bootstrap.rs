@@ -9,7 +9,10 @@ use crate::domain::{
 };
 
 use super::{
-    config_store::{save_json_config, KEY_GATEWAY_SETTINGS, KEY_PYTHON_SETTINGS},
+    config_store::{
+        load_or_init_admin_auth, save_json_config, DEFAULT_INITIAL_ADMIN_PASSWORD,
+        KEY_GATEWAY_SETTINGS, KEY_PYTHON_SETTINGS,
+    },
     Storage,
 };
 
@@ -74,6 +77,14 @@ const SAMPLE_REF_MD: &str = r##"# Text Toolkit 参数与输出说明
 "##;
 
 pub async fn ensure_default_records(storage: &Storage, cfg: &AppConfig) -> Result<()> {
+    let admin_auth = load_or_init_admin_auth(storage, cfg).await?;
+    if admin_auth.is_default_password {
+        tracing::warn!(
+            "管理后台已启用默认初始管理员密码 `{}`（可通过环境变量 ADMIN_PASSWORD 覆盖，或登录后在「系统设置」中修改）",
+            DEFAULT_INITIAL_ADMIN_PASSWORD
+        );
+    }
+
     let existing_gw: Option<(String,)> =
         sqlx::query_as("SELECT key FROM system_configs WHERE key = ?")
             .bind(KEY_GATEWAY_SETTINGS)

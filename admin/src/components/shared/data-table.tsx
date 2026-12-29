@@ -1,6 +1,7 @@
 "use client"
 
 import { cn } from "@/lib/utils"
+import { Loader2 } from "lucide-react"
 import { ReactNode } from "react"
 
 export interface Column<T> {
@@ -15,6 +16,8 @@ interface DataTableProps<T> {
   data: T[]
   onRowClick?: (item: T) => void
   emptyText?: string
+  loading?: boolean
+  loadingText?: string
   fixedLayout?: boolean
 }
 
@@ -23,10 +26,23 @@ export function DataTable<T extends { id: number | string }>({
   data,
   onRowClick,
   emptyText = "暂无数据",
+  loading = false,
+  loadingText = "正在加载列表数据...",
   fixedLayout = true,
 }: DataTableProps<T>) {
   const actionsColumn = columns.find((c) => c.key === "actions")
   const dataColumns = columns.filter((c) => c.key !== "actions")
+
+  if (loading && data.length === 0) {
+    return (
+      <div className="glass-table rounded-xl py-16 px-4 flex flex-col items-center justify-center gap-3 text-center">
+        <div className="relative w-10 h-10 rounded-full bg-[rgba(var(--theme-primary-rgb),0.12)] border border-[rgba(var(--theme-primary-rgb),0.26)] flex items-center justify-center">
+          <Loader2 className="w-5 h-5 text-theme animate-spin" />
+        </div>
+        <span className="text-xs sm:text-sm text-[var(--text-tertiary)]">{loadingText}</span>
+      </div>
+    )
+  }
 
   if (data.length === 0) {
     return (
@@ -37,8 +53,15 @@ export function DataTable<T extends { id: number | string }>({
   }
 
   return (
-    <>
-      <div className="hidden md:block glass-table rounded-xl overflow-x-auto">
+    <div className="relative">
+      {loading && (
+        <div className="absolute right-3 top-2.5 z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15 text-[11px] text-[var(--text-secondary)] pointer-events-none">
+          <Loader2 className="w-3.5 h-3.5 text-theme animate-spin" />
+          <span>刷新中...</span>
+        </div>
+      )}
+
+      <div className={cn("hidden md:block glass-table rounded-xl overflow-x-auto transition-opacity duration-150", loading && "opacity-75")}>
         <table className={cn("w-full", fixedLayout ? "table-fixed" : "table-auto")}>
           <thead>
             <tr>
@@ -88,7 +111,7 @@ export function DataTable<T extends { id: number | string }>({
         </table>
       </div>
 
-      <div className="md:hidden space-y-3">
+      <div className={cn("md:hidden space-y-3 transition-opacity duration-150", loading && "opacity-75")}>
         {data.map((item, rowIndex) => (
           <div
             key={item.id}
@@ -129,6 +152,6 @@ export function DataTable<T extends { id: number | string }>({
           </div>
         ))}
       </div>
-    </>
+    </div>
   )
 }

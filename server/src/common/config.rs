@@ -36,6 +36,7 @@ struct ServerSection {
 
 #[derive(Debug, Default, Deserialize)]
 struct AuthSection {
+    admin_password: Option<String>,
     admin_token: Option<String>,
     require_mcp_token: Option<bool>,
     master_key: Option<String>,
@@ -69,6 +70,7 @@ pub struct AppConfig {
     pub server_port: u16,
     pub allow_http: bool,
     pub allowed_origins: Vec<String>,
+    pub admin_password: String,
     pub admin_token: String,
     pub require_mcp_token: bool,
     pub master_key: String,
@@ -91,6 +93,7 @@ impl Default for AppConfig {
             server_port: 8080,
             allow_http: true,
             allowed_origins: Vec::new(),
+            admin_password: String::new(),
             admin_token: String::new(),
             require_mcp_token: false,
             master_key: "dev-master-key-change-me-in-production-32bytes".to_string(),
@@ -126,6 +129,16 @@ impl AppConfig {
         cfg
     }
 
+    pub fn effective_env_admin_password(&self) -> Option<&str> {
+        if !self.admin_password.is_empty() {
+            Some(self.admin_password.as_str())
+        } else if !self.admin_token.is_empty() {
+            Some(self.admin_token.as_str())
+        } else {
+            None
+        }
+    }
+
     fn merge_toml_file(&mut self, path: &Path) {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return;
@@ -157,6 +170,9 @@ impl AppConfig {
             }
         }
         if let Some(s) = parsed.auth {
+            if let Some(v) = s.admin_password {
+                self.admin_password = v.trim().to_string();
+            }
             if let Some(v) = s.admin_token {
                 self.admin_token = v.trim().to_string();
             }
@@ -230,6 +246,11 @@ impl AppConfig {
                 .collect();
             if !items.is_empty() {
                 self.allowed_origins = items;
+            }
+        }
+        if let Ok(v) = std::env::var("ADMIN_PASSWORD") {
+            if !v.trim().is_empty() {
+                self.admin_password = v.trim().to_string();
             }
         }
         if let Ok(v) = std::env::var("ADMIN_TOKEN") {

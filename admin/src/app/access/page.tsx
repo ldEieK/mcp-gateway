@@ -25,11 +25,13 @@ import {
   Trash2,
   ScrollText,
   Lock,
+  RefreshCw,
 } from "lucide-react"
 
 export default function AccessControlPage() {
   const [tokens, setTokens] = useState<ApiTokenView[]>([])
   const [audits, setAudits] = useState<AuditLogEntry[]>([])
+  const [loading, setLoading] = useState(true)
   const [notice, setNotice] = useState<string | null>(null)
 
   const [createOpen, setCreateOpen] = useState(false)
@@ -43,6 +45,7 @@ export default function AccessControlPage() {
   const [deletingToken, setDeletingToken] = useState<ApiTokenView | null>(null)
 
   const load = async () => {
+    setLoading(true)
     try {
       const [tList, aList] = await Promise.all([
         adminApi.listTokens(),
@@ -52,6 +55,8 @@ export default function AccessControlPage() {
       setAudits(aList)
     } catch (e) {
       setNotice(`加载访问控制数据失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -137,12 +142,19 @@ export default function AccessControlPage() {
                 普通 MCP 客户端仅授予 `mcp:call` 与 `skills:read`，严格隔离管理端操作权限
               </p>
             </div>
-            <GlassButton variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-              <Plus className="w-4 h-4" /> 签发新客户端 Token
-            </GlassButton>
+            <div className="flex items-center gap-2">
+              <GlassButton size="sm" onClick={load} disabled={loading}>
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新
+              </GlassButton>
+              <GlassButton variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                <Plus className="w-4 h-4" /> 签发新客户端 Token
+              </GlassButton>
+            </div>
           </div>
 
           <DataTable
+            loading={loading}
+            loadingText="正在加载已签发客户端 API Token..."
             emptyText="尚未签发客户端 API Token"
             data={tokens}
             columns={[
@@ -226,6 +238,8 @@ export default function AccessControlPage() {
             </p>
           </div>
           <DataTable
+            loading={loading}
+            loadingText="正在加载管理与执行审计日志..."
             emptyText="暂无审计记录"
             data={audits.slice(0, 30)}
             columns={[

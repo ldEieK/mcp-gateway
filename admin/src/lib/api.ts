@@ -381,11 +381,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers,
+    credentials: "same-origin",
     cache: "no-store",
   })
 
-  if (res.status === 401 && path !== "/api/auth/verify") {
+  if (
+    res.status === 401 &&
+    path !== "/api/auth/verify" &&
+    path !== "/api/auth/login" &&
+    path !== "/api/auth/status"
+  ) {
+    setSavedAdminToken("")
     if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("mcp-gateway:auth-required"))
       window.dispatchEvent(new CustomEvent("mobile-chat:auth-required"))
     }
   }
@@ -398,11 +406,43 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const adminApi = {
-  getAuthStatus: () => request<{ auth_required: boolean }>("/api/auth/status"),
+  getAuthStatus: () =>
+    request<{
+      auth_required: boolean
+      authenticated: boolean
+      is_default_password: boolean
+    }>("/api/auth/status"),
+  login: (password: string) =>
+    request<{
+      valid: boolean
+      authenticated: boolean
+      session_token: string
+      expires_in: number
+      is_default_password: boolean
+    }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
   verifyToken: (token: string) =>
-    request<{ valid: boolean }>("/api/auth/verify", {
+    request<{ valid: boolean; session_token?: string }>("/api/auth/verify", {
       method: "POST",
       body: JSON.stringify({ token }),
+    }),
+  logout: () =>
+    request<{ logged_out: boolean }>("/api/auth/logout", {
+      method: "POST",
+    }),
+  changeAdminPassword: (currentPassword: string, newPassword: string) =>
+    request<{
+      updated: boolean
+      session_token: string
+      is_default_password: boolean
+    }>("/api/admin/auth/password", {
+      method: "PUT",
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
     }),
 
   getDashboard: () => request<DashboardData>("/api/admin/dashboard"),
@@ -628,6 +668,7 @@ export const adminApi = {
       python: PythonRuntimeSettings
       data_dir: string
       admin_auth_enabled: boolean
+      is_default_password?: boolean
     }>("/api/admin/settings"),
   saveGatewaySettings: (body: GatewaySettings) =>
     request<GatewaySettings>("/api/admin/settings/gateway", {
@@ -648,6 +689,7 @@ export const adminApi = {
     const res = await fetch("/api/admin/backup/export", {
       method: "POST",
       headers,
+      credentials: "same-origin",
       body: JSON.stringify(body),
     })
     if (!res.ok) {

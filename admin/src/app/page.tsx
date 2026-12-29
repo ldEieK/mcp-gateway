@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import Link from "next/link"
+import { useRouter } from "next/navigation"
 import { StatsRow } from "@/components/shared"
 import { DonutChart } from "@/components/charts"
 import { CodeViewer, GlassButton, GlassCard, GlassDrawer, GlassToast } from "@/components/glass"
@@ -18,9 +19,12 @@ import {
   ShieldAlert,
   Terminal,
   ArrowRight,
+  Loader2,
+  Plus,
 } from "lucide-react"
 
 export default function DashboardPage() {
+  const router = useRouter()
   const [data, setData] = useState<DashboardData | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -32,14 +36,14 @@ export default function DashboardPage() {
   const load = async (manual = false) => {
     if (loadingRef.current) return
     loadingRef.current = true
-    if (!data) setLoading(true)
+    if (!data || manual) setLoading(true)
     try {
       const res = await adminApi.getDashboard()
       setData(res)
       setError(null)
       if (manual) setNotice("网关与技能中心状态已刷新")
     } catch (e) {
-      const msg = e instanceof Error ? e.message : "无法连接到 Rust 网关后端 (127.0.0.1:8080)"
+      const msg = e instanceof Error ? e.message : "无法连接到 Rust 网关后端"
       setError(msg)
       if (manual) setNotice(`刷新失败：${msg}`)
     } finally {
@@ -71,17 +75,28 @@ export default function DashboardPage() {
   const backends = data?.backends || []
   const recentCalls = data?.recent_calls || []
   const recentTasks = data?.recent_tasks || []
+  const initialLoading = loading && !data
 
   const okRate =
     st && st.total_24h_calls > 0
       ? Math.round((st.ok_24h_calls / st.total_24h_calls) * 100)
       : 100
 
+  const healthyCount = backends.filter((b) => b.health_status === "healthy").length
+  const degradedCount = backends.filter((b) => b.health_status === "degraded").length
+  const offlineCount = backends.filter((b) => b.health_status === "offline").length
+  const unknownCount = backends.filter(
+    (b) =>
+      b.health_status !== "healthy" &&
+      b.health_status !== "degraded" &&
+      b.health_status !== "offline"
+  ).length
+
   const backendDistribution = [
-    { name: "健康 (healthy)", value: backends.filter((b) => b.health_status === "healthy").length },
-    { name: "降级 (degraded)", value: backends.filter((b) => b.health_status === "degraded").length },
-    { name: "离线 (offline)", value: backends.filter((b) => b.health_status === "offline").length },
-    { name: "待探测 (unknown)", value: backends.filter((b) => b.health_status === "unknown").length },
+    { name: "健康在线", value: healthyCount, color: "#34d399" },
+    { name: "响应降级", value: degradedCount, color: "#fbbf24" },
+    { name: "离线隔离", value: offlineCount, color: "#f87171" },
+    { name: "待探测", value: unknownCount, color: "#94a3b8" },
   ].filter((d) => d.value > 0)
 
   return (
@@ -91,9 +106,7 @@ export default function DashboardPage() {
           <GlassCard className="p-4 border border-red-500/40 bg-red-500/10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-red-300 text-sm min-w-0">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span className="break-words">
-                网关后端未连接：{error}（请确认已启动 `cd server && cargo run`）
-              </span>
+              <span className="break-words">网关后端请求异常：{error}</span>
             </div>
             <GlassButton size="sm" onClick={() => load(true)}>
               <RefreshCw className="w-3.5 h-3.5" /> 重新连接
@@ -101,21 +114,18 @@ export default function DashboardPage() {
           </GlassCard>
         )}
 
-        {/* 纯 HTTP 部署安全边界提示（规划第 7 节要求） */}
         {gw?.is_plain_http && (
           <GlassCard className="p-4 border border-amber-500/35 bg-amber-500/[0.08] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 text-amber-200 text-xs sm:text-sm">
               <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-amber-400" />
               <div>
                 <span className="font-semibold text-amber-100">纯 HTTP 部署模式运行中：</span>
-                网关不强制要求 HTTPS，内网与受保护容器网络可直接使用；若跨公网暴露，明文 HTTP 下的 Bearer Token 与请求载荷可能被窃听或篡改，建议在前端 Nginx / Cloudflare 终止 TLS 并开启访问凭证。
+                网关不强制要求 HTTPS，内网与受保护容器网络可直接使用；若跨公网暴露，建议在前端 Nginx / Cloudflare 终止 TLS 并为客户端开启访问凭证。
               </div>
             </div>
-            <Link href="/access" className="shrink-0">
-              <GlassButton size="sm">
-                配置访问凭证 <ArrowRight className="w-3.5 h-3.5" />
-              </GlassButton>
-            </Link>
+            <GlassButton size="sm" className="shrink-0" onClick={() => router.push("/access")}>
+              配置访问凭证 <ArrowRight className="w-3.5 h-3.5" />
+            </GlassButton>
           </GlassCard>
         )}
 
@@ -194,105 +204,182 @@ export default function DashboardPage() {
           stats={[
             {
               title: "已接入 MCP 后端",
-              value: st ? `${st.healthy_backends} / ${st.total_backends}` : "0 / 0",
-              change: st ? `${st.enabled_backends} 个已启用` : "加载中",
+              value: st ? `${st.healthy_backends} / ${st.total_backends}` : "—",
+              change: st ? `${st.enabled_backends} 个已启用` : "正在加载...",
               changeType: "positive",
               icon: Server,
             },
             {
               title: "聚合工具总数",
-              value: String(st?.total_tools ?? 0),
+              value: st ? String(st.total_tools) : "—",
               change: "自动命名空间隔离",
               changeType: "positive",
               icon: Wrench,
             },
             {
               title: "Agent Skills 技能库",
-              value: String(st?.total_skills ?? 0),
-              change: `${st?.public_skills ?? 0} 个公开 · ${st?.python_skills ?? 0} 个含 Python 脚本`,
+              value: st ? String(st.total_skills) : "—",
+              change: st
+                ? `${st.public_skills} 个公开 · ${st.python_skills} 个含 Python 脚本`
+                : "正在加载...",
               changeType: "positive",
               icon: Package,
             },
             {
               title: "24h 工具调用成功率",
-              value: `${okRate}%`,
-              change: `${st?.total_24h_calls ?? 0} 次调用 · 均耗时 ${st?.avg_latency_ms ?? 0}ms`,
+              value: st ? `${okRate}%` : "—",
+              change: st
+                ? `${st.total_24h_calls} 次调用 · 均耗时 ${st.avg_latency_ms}ms`
+                : "正在加载...",
               changeType: okRate >= 95 ? "positive" : "negative",
               icon: Activity,
             },
           ]}
         />
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-          {/* 后端健康状态分布 */}
-          <GlassCard className="p-5 flex flex-col justify-between">
-            <div className="flex items-center justify-between mb-3">
-              <div>
-                <h3 className="text-base font-semibold text-white">MCP 后端健康矩阵</h3>
-                <p className="text-xs text-[var(--text-muted)]">单后端离线自动隔离，不拖垮网关</p>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
+          {/* MCP 后端健康矩阵卡片 */}
+          <GlassCard className="p-5 flex flex-col">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-white leading-snug">
+                  MCP 后端健康矩阵
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                  单后端离线自动隔离，不拖垮网关
+                </p>
               </div>
-              <Link href="/backends" className="text-xs text-theme hover:underline">
+              <Link
+                href="/backends"
+                className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-theme hover:underline whitespace-nowrap mt-0.5"
+              >
                 管理后端 →
               </Link>
             </div>
 
-            {backendDistribution.length > 0 ? (
-              <div className="my-2">
-                <DonutChart
-                  data={backendDistribution}
-                  centerValue={String(backends.length)}
-                  centerLabel="后端实例"
-                />
+            {initialLoading ? (
+              <div className="flex-1 min-h-[236px] rounded-xl border border-white/[0.06] bg-white/[0.02] flex flex-col items-center justify-center gap-2.5">
+                <Loader2 className="w-6 h-6 text-theme animate-spin" />
+                <span className="text-xs text-[var(--text-tertiary)]">
+                  正在探测后端健康状态...
+                </span>
+              </div>
+            ) : backends.length === 0 ? (
+              <div className="flex-1 min-h-[236px] rounded-xl border border-dashed border-white/[0.12] bg-white/[0.025] px-5 py-7 flex flex-col items-center justify-center text-center">
+                <div className="w-11 h-11 rounded-2xl bg-[rgba(var(--theme-primary-rgb),0.14)] border border-[rgba(var(--theme-primary-rgb),0.28)] flex items-center justify-center mb-3">
+                  <Server className="w-5 h-5 text-theme" />
+                </div>
+                <p className="text-sm font-medium text-white/90">尚未注册下游 MCP 后端服务</p>
+                <p className="text-xs text-[var(--text-muted)] mt-1.5 mb-4 max-w-[232px] leading-relaxed">
+                  支持接入远程 Streamable HTTP 或本地 stdio 服务，自动完成工具发现与故障隔离
+                </p>
+                <GlassButton
+                  size="sm"
+                  variant="primary"
+                  onClick={() => router.push("/backends")}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  添加首个 MCP 后端
+                </GlassButton>
               </div>
             ) : (
-              <div className="py-10 text-center space-y-3">
-                <p className="text-xs text-[var(--text-muted)]">尚未注册下游 MCP 后端服务</p>
-                <Link href="/backends">
-                  <GlassButton size="sm" variant="primary" className="mx-auto">
-                    添加首个 MCP 后端
-                  </GlassButton>
-                </Link>
+              <div className="flex-1 flex flex-col justify-between">
+                <div>
+                  <div className="h-[184px] w-full">
+                    <DonutChart
+                      data={backendDistribution}
+                      centerValue={String(backends.length)}
+                      centerLabel="后端实例"
+                      valueSuffix=" 个后端"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 mt-1 mb-3 text-[11px] text-[var(--text-tertiary)]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                      健康 {healthyCount}
+                    </span>
+                    {degradedCount > 0 && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-amber-400" />
+                        降级 {degradedCount}
+                      </span>
+                    )}
+                    {offlineCount > 0 && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-red-400" />
+                        离线 {offlineCount}
+                      </span>
+                    )}
+                    {unknownCount > 0 && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-slate-400" />
+                        待探测 {unknownCount}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-3 border-t border-white/[0.08]">
+                  {backends.slice(0, 4).map((b) => (
+                    <div
+                      key={b.backend_id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.025] border border-white/[0.05] text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            b.health_status === "healthy"
+                              ? "bg-emerald-400"
+                              : b.health_status === "offline"
+                                ? "bg-red-400"
+                                : b.health_status === "degraded"
+                                  ? "bg-amber-400"
+                                  : "bg-slate-400"
+                          }`}
+                        />
+                        <span className="font-mono text-white truncate">{b.backend_id}</span>
+                        <span className="text-[var(--text-muted)] truncate">
+                          ({b.display_name})
+                        </span>
+                      </div>
+                      <span className="text-[var(--text-tertiary)] font-mono shrink-0">
+                        {b.tool_count} 工具
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
-
-            <div className="space-y-2 pt-3 border-t border-white/[0.07]">
-              {backends.slice(0, 4).map((b) => (
-                <div key={b.backend_id} className="flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className={`w-2 h-2 rounded-full shrink-0 ${
-                        b.health_status === "healthy"
-                          ? "bg-emerald-400"
-                          : b.health_status === "offline"
-                            ? "bg-red-400"
-                            : "bg-amber-400"
-                      }`}
-                    />
-                    <span className="font-mono text-white truncate">{b.backend_id}</span>
-                    <span className="text-[var(--text-muted)] truncate">({b.display_name})</span>
-                  </div>
-                  <span className="text-[var(--text-tertiary)] shrink-0">{b.tool_count} 工具</span>
-                </div>
-              ))}
-            </div>
           </GlassCard>
 
           {/* 近期工具路由调用追踪（参数已自动脱敏） */}
           <GlassCard className="p-5 lg:col-span-2 flex flex-col">
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <h3 className="text-base font-semibold text-white">近期 MCP 工具调用追踪</h3>
-                <p className="text-xs text-[var(--text-muted)]">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-white leading-snug">
+                  近期 MCP 工具调用追踪
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5">
                   按请求追踪来源客户端、目标后端与耗时（敏感凭证字段默认脱敏）
                 </p>
               </div>
-              <Link href="/tools" className="text-xs text-theme hover:underline">
+              <Link
+                href="/tools"
+                className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-theme hover:underline whitespace-nowrap mt-0.5"
+              >
                 工具调试台 →
               </Link>
             </div>
 
-            {recentCalls.length === 0 ? (
-              <div className="flex-1 py-12 text-center text-xs text-[var(--text-muted)]">
+            {initialLoading ? (
+              <div className="flex-1 min-h-[236px] rounded-xl border border-white/[0.06] bg-white/[0.02] flex flex-col items-center justify-center gap-2.5">
+                <Loader2 className="w-6 h-6 text-theme animate-spin" />
+                <span className="text-xs text-[var(--text-tertiary)]">
+                  正在加载调用追踪记录...
+                </span>
+              </div>
+            ) : recentCalls.length === 0 ? (
+              <div className="flex-1 min-h-[236px] rounded-xl border border-dashed border-white/[0.1] bg-white/[0.02] flex items-center justify-center px-6 text-center text-xs text-[var(--text-muted)]">
                 暂无 MCP 工具调用记录，可通过 `/mcp` 客户端或「工具总览」发起调用测试
               </div>
             ) : (
@@ -351,16 +438,24 @@ export default function DashboardPage() {
 
         {/* 近期后台任务动态 */}
         <GlassCard className="p-5">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-theme" />
-              <h3 className="text-base font-semibold text-white">近期后台任务状态</h3>
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <Terminal className="w-4 h-4 text-theme shrink-0" />
+              <h3 className="text-base font-semibold text-white truncate">近期后台任务状态</h3>
             </div>
-            <Link href="/tasks" className="text-xs text-theme hover:underline">
+            <Link
+              href="/tasks"
+              className="shrink-0 text-xs font-medium text-theme hover:underline whitespace-nowrap"
+            >
               查看全部任务记录 →
             </Link>
           </div>
-          {recentTasks.length === 0 ? (
+          {initialLoading ? (
+            <div className="py-8 flex items-center justify-center gap-2.5 text-xs text-[var(--text-tertiary)]">
+              <Loader2 className="w-4 h-4 text-theme animate-spin" />
+              <span>正在加载后台任务动态...</span>
+            </div>
+          ) : recentTasks.length === 0 ? (
             <p className="text-xs text-[var(--text-muted)] py-4">
               暂无后台任务。执行后端工具同步、GitHub 技能拉取或 Python 依赖安装时将在此实时呈现进度。
             </p>
@@ -376,7 +471,7 @@ export default function DashboardPage() {
                     <span className="text-xs font-medium text-white truncate">
                       {t.target_name || t.task_type}
                     </span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-sky-300">
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-sky-300 shrink-0">
                       {t.status}
                     </span>
                   </div>
@@ -423,7 +518,9 @@ export default function DashboardPage() {
               </div>
             )}
             <div>
-              <p className="text-xs text-[var(--text-tertiary)] mb-2">脱敏请求参数 (Redacted Arguments)</p>
+              <p className="text-xs text-[var(--text-tertiary)] mb-2">
+                脱敏请求参数 (Redacted Arguments)
+              </p>
               <CodeViewer
                 code={JSON.stringify(viewingCall.params_redacted, null, 2)}
                 language="json"

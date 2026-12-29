@@ -49,7 +49,8 @@ use crate::{
     },
     state::AppState,
     storage::config_store::{
-        load_gateway_settings, load_python_settings, save_json_config, KEY_GATEWAY_SETTINGS,
+        load_gateway_settings, load_or_init_admin_auth, load_python_settings, save_admin_auth,
+        save_json_config, AdminAuthRecord, KEY_ADMIN_AUTH, KEY_GATEWAY_SETTINGS,
         KEY_PYTHON_SETTINGS,
     },
 };
@@ -154,6 +155,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/admin/audit-logs", get(api_list_audit_logs))
         // System Settings & Migration Backup/Restore
+        .route("/api/admin/auth/password", put(api_change_admin_password))
         .route("/api/admin/settings", get(api_get_settings))
         .route("/api/admin/settings/gateway", put(api_save_gateway_settings))
         .route("/api/admin/settings/python", put(api_save_python_settings))
@@ -210,7 +212,7 @@ async fn get_dashboard(State(state): State<AppState>) -> AppResult<Json<ApiRespo
             "legacy_compat": gw.enable_legacy_mcp_compat,
             "is_plain_http": gw.public_base_url.starts_with("http://"),
             "require_mcp_token": gw.require_mcp_token,
-            "admin_auth_enabled": !state.config.admin_token.is_empty(),
+            "admin_auth_enabled": true,
             "allowed_origins": gw.allowed_origins,
         },
         "stats": {
@@ -1066,14 +1068,85 @@ async fn api_list_audit_logs(State(state): State<AppState>) -> AppResult<Json<Ap
     Ok(ApiResponse::ok(json!(logs)))
 }
 
+#[derive(Deserialize)]
+struct ChangePasswordInput {
+    current_password: String,
+    new_password: String,
+}
+
+async fn api_change_admin_password(
+    State(state): State<AppState>,
+    Json(input): Json<ChangePasswordInput>,
+) -> AppResult<Response> {
+    let current = input.current_password.trim();
+    let next_pw = input.new_password.trim();
+    if current.is_empty() {
+        return Err(AppError::BadRequest("请输入当前管理员密码".to_string()));
+    }
+    if next_pw.chars().count() < 6 {
+        return Err(AppError::BadRequest("新管理员密码长度不能少于 6 位".to_string()));
+    }
+
+    let auth_rec = load_or_init_admin_auth(&state.storage, &state.config)
+        .await
+        .map_err(AppError::Internal)?;
+    let valid_current = auth_rec.verify_password(current)
+        || (!state.config.admin_token.is_empty()
+            && crate::common::error::constant_time_eq(
+                current.as_bytes(),
+                state.config.admin_token.as_bytes(),
+            ));
+    if !valid_current {
+        return Err(AppError::Unauthorized("当前管理员密码不正确".to_string()));
+    }
+
+    let updated_rec = AdminAuthRecord::new_with_password(next_pw, false);
+    save_admin_auth(&state.storage, &updated_rec)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let session_token = super::issue_admin_session_token(
+        &state.config.master_key,
+        &updated_rec.password_hash,
+        super::ADMIN_SESSION_TTL_SECS,
+    );
+    let cookie = super::build_session_cookie(&session_token, super::ADMIN_SESSION_TTL_SECS);
+
+    record_audit(
+        &state.storage,
+        "admin",
+        "admin.auth.password_change",
+        "system_config",
+        KEY_ADMIN_AUTH,
+        &json!({ "rotated": true }),
+    )
+    .await;
+
+    let mut resp = ApiResponse::ok(json!({
+        "updated": true,
+        "session_token": session_token,
+        "is_default_password": false,
+    }))
+    .into_response();
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
+}
+
 async fn api_get_settings(State(state): State<AppState>) -> AppResult<Json<ApiResponse<Value>>> {
     let gw = load_gateway_settings(&state.storage).await;
     let py = load_python_settings(&state.storage).await;
+    let is_default_password = load_or_init_admin_auth(&state.storage, &state.config)
+        .await
+        .map(|r| r.is_default_password)
+        .unwrap_or(false);
     Ok(ApiResponse::ok(json!({
         "gateway": gw,
         "python": py,
         "data_dir": state.config.data_dir.to_string_lossy(),
-        "admin_auth_enabled": !state.config.admin_token.is_empty(),
+        "admin_auth_enabled": true,
+        "is_default_password": is_default_password,
     })))
 }
 

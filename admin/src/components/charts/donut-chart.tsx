@@ -4,7 +4,6 @@ import { useState, useEffect } from "react"
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, Label } from "recharts"
 import { useTheme } from "@/contexts/theme-context"
 
-// Hook for mobile detection
 function useIsMobile(breakpoint = 768) {
   const [isMobile, setIsMobile] = useState(false)
 
@@ -30,14 +29,26 @@ interface DonutChartProps {
   outerRadius?: number
   centerLabel?: string
   centerValue?: string
+  valueSuffix?: string
 }
 
-const CustomTooltip = ({ active, payload }: any) => {
+const CustomTooltip = ({
+  active,
+  payload,
+  valueSuffix = "",
+}: {
+  active?: boolean
+  payload?: { name: string; value: number }[]
+  valueSuffix?: string
+}) => {
   if (active && payload && payload.length) {
     return (
-      <div className="glass-card p-3 rounded-xl border border-white/[0.08]">
-        <p className="text-white font-medium text-sm">{payload[0].name}</p>
-        <p className="text-[var(--text-tertiary)] text-xs">{payload[0].value}%</p>
+      <div className="glass-dropdown px-3 py-2 rounded-xl border border-white/[0.12] shadow-xl">
+        <p className="text-white font-medium text-xs">{payload[0].name}</p>
+        <p className="text-[var(--text-tertiary)] text-xs font-mono mt-0.5">
+          {payload[0].value}
+          {valueSuffix}
+        </p>
       </div>
     )
   }
@@ -46,10 +57,11 @@ const CustomTooltip = ({ active, payload }: any) => {
 
 export function DonutChart({
   data,
-  innerRadius = 55,
-  outerRadius = 85,
+  innerRadius = 54,
+  outerRadius = 78,
   centerLabel,
-  centerValue = "27%"
+  centerValue = "0",
+  valueSuffix = "",
 }: DonutChartProps) {
   const { colors, themeMode } = useTheme()
   const isMobile = useIsMobile()
@@ -59,66 +71,77 @@ export function DonutChart({
     colors.chartColors.tertiary,
     colors.gradientTo,
     colors.chartColors.primary + "cc",
-    colors.chartColors.secondary + "cc"
+    colors.chartColors.secondary + "cc",
   ]
 
-  // Responsive radius values
   const responsiveInnerRadius = isMobile ? Math.min(innerRadius, 45) : innerRadius
-  const responsiveOuterRadius = isMobile ? Math.min(outerRadius, 70) : outerRadius
-  const centerFontSize = isMobile ? "18px" : "24px"
+  const responsiveOuterRadius = isMobile ? Math.min(outerRadius, 68) : outerRadius
+  const primaryTextFill = themeMode === "light" ? "#151c2c" : "#ffffff"
+  const subTextFill = themeMode === "light" ? "rgba(21,28,44,0.58)" : "rgba(255,255,255,0.55)"
 
   return (
     <ResponsiveContainer width="100%" height="100%">
       <PieChart>
-        <defs>
-          <pattern
-            id="stripes"
-            patternUnits="userSpaceOnUse"
-            width="4"
-            height="4"
-            patternTransform="rotate(45)"
-          >
-            <rect width="4" height="4" fill={chartPalette[0]} />
-            <line
-              x1="0"
-              y1="0"
-              x2="0"
-              y2="4"
-              stroke="rgba(255,255,255,0.25)"
-              strokeWidth="2"
-            />
-          </pattern>
-        </defs>
         <Pie
           data={data}
           cx="50%"
           cy="50%"
           innerRadius={responsiveInnerRadius}
           outerRadius={responsiveOuterRadius}
-          paddingAngle={isMobile ? 2 : 3}
+          paddingAngle={data.length > 1 ? (isMobile ? 2 : 3) : 0}
           dataKey="value"
-          animationDuration={1200}
+          animationDuration={700}
           animationEasing="ease-out"
-          stroke={themeMode === "light" ? "rgba(255,255,255,0.85)" : "rgba(0,0,0,0.3)"}
+          stroke={themeMode === "light" ? "rgba(255,255,255,0.85)" : "rgba(0,0,0,0.35)"}
           strokeWidth={1}
         >
           {data.map((entry, index) => (
             <Cell
               key={`cell-${index}`}
-              fill={index === 0 ? "url(#stripes)" : (entry.color || chartPalette[index % chartPalette.length])}
+              fill={entry.color || chartPalette[index % chartPalette.length]}
             />
           ))}
           <Label
-            value={centerValue}
-            position="center"
-            fill={themeMode === "light" ? "#151c2c" : "#ffffff"}
-            style={{
-              fontSize: centerFontSize,
-              fontWeight: "bold"
+            content={({ viewBox }) => {
+              const vb = viewBox as { cx?: number; cy?: number } | undefined
+              const cx = vb?.cx ?? 0
+              const cy = vb?.cy ?? 0
+              return (
+                <g>
+                  <text
+                    x={cx}
+                    y={centerLabel ? cy - 5 : cy + 6}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill={primaryTextFill}
+                    style={{
+                      fontSize: isMobile ? "19px" : "23px",
+                      fontWeight: 700,
+                    }}
+                  >
+                    {centerValue}
+                  </text>
+                  {centerLabel && (
+                    <text
+                      x={cx}
+                      y={cy + 15}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fill={subTextFill}
+                      style={{
+                        fontSize: "11px",
+                        fontWeight: 500,
+                      }}
+                    >
+                      {centerLabel}
+                    </text>
+                  )}
+                </g>
+              )
             }}
           />
         </Pie>
-        <Tooltip content={<CustomTooltip />} cursor={false} />
+        <Tooltip content={<CustomTooltip valueSuffix={valueSuffix} />} cursor={false} />
       </PieChart>
     </ResponsiveContainer>
   )

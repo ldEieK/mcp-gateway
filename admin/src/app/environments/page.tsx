@@ -25,11 +25,13 @@ import {
   CheckCircle2,
   Trash2,
   Layers,
+  RefreshCw,
 } from "lucide-react"
 
 export default function EnvironmentsPage() {
   const [overview, setOverview] = useState<PythonRuntimeOverview | null>(null)
   const [skills, setSkills] = useState<SkillRecord[]>([])
+  const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState("全部技能")
   const [notice, setNotice] = useState<string | null>(null)
@@ -49,6 +51,7 @@ export default function EnvironmentsPage() {
   } | null>(null)
 
   const load = async () => {
+    setLoading(true)
     try {
       const [ov, skList] = await Promise.all([
         adminApi.getPythonOverview(),
@@ -58,6 +61,8 @@ export default function EnvironmentsPage() {
       setSkills(skList)
     } catch (e) {
       setNotice(`加载 Python 环境失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -172,12 +177,19 @@ export default function EnvironmentsPage() {
           ]}
           onFilterSelect={setStatusFilter}
           extraActions={
-            <GlassButton size="sm" onClick={openCleanupModal}>
-              <Trash2 className="w-3.5 h-3.5" /> 环境空间清理预检
-            </GlassButton>
+            <div className="flex items-center gap-2">
+              <GlassButton size="sm" onClick={load} disabled={loading}>
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新
+              </GlassButton>
+              <GlassButton size="sm" onClick={openCleanupModal}>
+                <Trash2 className="w-3.5 h-3.5" /> 环境空间清理预检
+              </GlassButton>
+            </div>
           }
         >
           <DataTable
+            loading={loading}
+            loadingText="正在探测 Python 3 运行环境与技能依赖..."
             emptyText="暂无技能记录"
             data={filtered.map((s) => ({ ...s, id: s.skill_id }))}
             onRowClick={openSkillEnvDrawer}

@@ -21,7 +21,7 @@ impl Storage {
     pub async fn connect_and_init(cfg: &AppConfig, crypto: CryptoService) -> Result<Self> {
         tokio::fs::create_dir_all(&cfg.data_dir).await?;
         tokio::fs::create_dir_all(cfg.skills_dir()).await?;
-        tokio::fs::create_dir_all(cfg.shared_env_dir()).await?;
+        tokio::fs::create_dir_all(cfg.envs_dir()).await?;
         tokio::fs::create_dir_all(cfg.skill_envs_dir()).await?;
         tokio::fs::create_dir_all(cfg.backups_dir()).await?;
         tokio::fs::create_dir_all(cfg.tmp_dir()).await?;

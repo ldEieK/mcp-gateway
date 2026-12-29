@@ -15,7 +15,9 @@ allow_http = true
 allowed_origins = []
 
 [auth]
-# 管理端访问口令（为空时允许内网免密访问管理台，公网部署强烈建议配置）
+# 管理后台登录密码（为空时首次启动自动初始化默认密码 admin123456，登录后可在系统设置修改）
+admin_password = ""
+# 可选 CLI/脚本管理访问口令兼容项
 admin_token = ""
 # 客户端调用 /mcp 是否强制要求 API Token（也可在管理台系统设置动态调整）
 require_mcp_token = false

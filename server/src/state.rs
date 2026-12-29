@@ -15,6 +15,7 @@ pub struct AppState {
     pub task_cancel_flags: Arc<DashMap<String, Arc<AtomicBool>>>,
     pub task_events_tx: broadcast::Sender<String>,
     pub rate_windows: Arc<DashMap<String, (u64, u32)>>,
+    pub revoked_sessions: Arc<DashMap<String, i64>>,
 }
 
 impl AppState {
@@ -36,6 +37,7 @@ impl AppState {
             task_cancel_flags: Arc::new(DashMap::new()),
             task_events_tx,
             rate_windows: Arc::new(DashMap::new()),
+            revoked_sessions: Arc::new(DashMap::new()),
         }
     }
 

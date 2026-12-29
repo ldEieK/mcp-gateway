@@ -24,6 +24,7 @@ import {
   BackupPreviewReport,
   GatewaySettings,
   PythonRuntimeSettings,
+  setSavedAdminToken,
 } from "@/lib/api"
 import {
   Shield,
@@ -40,6 +41,11 @@ import {
   Sparkles,
   Download,
   Upload,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Loader2,
+  AlertTriangle,
 } from "lucide-react"
 
 const DEFAULT_GW: GatewaySettings = {
@@ -97,6 +103,12 @@ export default function SettingsPage() {
   const [originsText, setOriginsText] = useState("")
   const [py, setPy] = useState<PythonRuntimeSettings>(DEFAULT_PY)
   const [dataDir, setDataDir] = useState("./data")
+  const [isDefaultPassword, setIsDefaultPassword] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState("")
+  const [newPassword, setNewPassword] = useState("")
+  const [confirmPassword, setConfirmPassword] = useState("")
+  const [showPasswords, setShowPasswords] = useState(false)
+  const [savingPassword, setSavingPassword] = useState(false)
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -122,9 +134,41 @@ export default function SettingsPage() {
         setOriginsText((res.gateway.allowed_origins || []).join(", "))
         setPy(res.python)
         setDataDir(res.data_dir)
+        setIsDefaultPassword(Boolean(res.is_default_password))
       })
       .catch(() => {})
   }, [])
+
+  const handleChangeAdminPassword = async () => {
+    if (!currentPassword.trim()) {
+      setNotice("请输入当前管理员密码")
+      return
+    }
+    if (newPassword.trim().length < 6) {
+      setNotice("密码修改失败：新管理员密码长度不能少于 6 位")
+      return
+    }
+    if (newPassword.trim() !== confirmPassword.trim()) {
+      setNotice("密码修改失败：两次输入的新密码不一致")
+      return
+    }
+    setSavingPassword(true)
+    try {
+      const res = await adminApi.changeAdminPassword(currentPassword.trim(), newPassword.trim())
+      if (res.session_token) {
+        setSavedAdminToken(res.session_token)
+      }
+      setIsDefaultPassword(false)
+      setCurrentPassword("")
+      setNewPassword("")
+      setConfirmPassword("")
+      setNotice("管理员登录密码已更新，其他浏览器的旧登录会话已自动失效")
+    } catch (e) {
+      setNotice(`密码修改失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSavingPassword(false)
+    }
+  }
 
   const handleSaveGateway = async () => {
     setSaving(true)
@@ -243,6 +287,85 @@ export default function SettingsPage() {
 
           <div className="flex-1 space-y-6">
             {activeTab === "gateway" && (
+              <>
+              <GlassCard className="p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-theme" />
+                      <h3 className="text-lg font-medium text-white">管理后台管理员密码</h3>
+                    </div>
+                    <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                      登录管理控制台所使用的管理员密码（加盐 SHA-256 加密存储，修改后其他设备旧会话立即失效）
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowPasswords((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] hover:text-white self-start sm:self-auto"
+                  >
+                    {showPasswords ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    {showPasswords ? "隐藏明文" : "显示输入"}
+                  </button>
+                </div>
+
+                {isDefaultPassword && (
+                  <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                    <span>当前仍在使用系统初始默认密码，为保障网关安全，请立即修改为自定义强密码。</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">当前管理员密码</label>
+                    <GlassInput
+                      type={showPasswords ? "text" : "password"}
+                      placeholder="输入当前密码"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">新管理员密码（至少 6 位）</label>
+                    <GlassInput
+                      type={showPasswords ? "text" : "password"}
+                      placeholder="输入新密码"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">确认新管理员密码</label>
+                    <GlassInput
+                      type={showPasswords ? "text" : "password"}
+                      placeholder="再次输入新密码"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleChangeAdminPassword()
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <GlassButton
+                  variant="primary"
+                  onClick={handleChangeAdminPassword}
+                  disabled={savingPassword || !currentPassword.trim() || !newPassword.trim()}
+                >
+                  {savingPassword ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" /> 更新中...
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound className="w-4 h-4" /> 更新管理员密码
+                    </>
+                  )}
+                </GlassButton>
+              </GlassCard>
+
               <GlassCard className="p-6 space-y-5">
                 <div>
                   <h3 className="text-lg font-medium text-white">MCP 网关协议、HTTP 部署与 Origin 防护</h3>
@@ -324,6 +447,7 @@ export default function SettingsPage() {
                   <Save className="w-4 h-4" /> {saving ? "保存中..." : "保存网关策略"}
                 </GlassButton>
               </GlassCard>
+              </>
             )}
 
             {activeTab === "python" && (

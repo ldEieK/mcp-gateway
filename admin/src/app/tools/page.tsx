@@ -11,10 +11,11 @@ import {
   GlassToast,
 } from "@/components/glass"
 import { adminApi, AggregatedTool } from "@/lib/api"
-import { Wrench, Play, Server, CheckCircle2, Copy, Check } from "lucide-react"
+import { Wrench, Play, Server, CheckCircle2, Copy, Check, RefreshCw } from "lucide-react"
 
 export default function ToolsPage() {
   const [tools, setTools] = useState<AggregatedTool[]>([])
+  const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState("")
   const [backendFilter, setBackendFilter] = useState("全部后端")
   const [notice, setNotice] = useState<string | null>(null)
@@ -27,11 +28,14 @@ export default function ToolsPage() {
   const [callOutput, setCallOutput] = useState<string | null>(null)
 
   const load = async () => {
+    setLoading(true)
     try {
       const list = await adminApi.listTools()
       setTools(list)
     } catch (e) {
       setNotice(`加载工具总览失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -110,8 +114,15 @@ export default function ToolsPage() {
           onSearchChange={setSearch}
           filterGroups={[{ label: "按来源后端筛选", options: ["全部后端", ...backendNames] }]}
           onFilterSelect={setBackendFilter}
+          extraActions={
+            <GlassButton size="sm" onClick={load} disabled={loading}>
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新
+            </GlassButton>
+          }
         >
           <DataTable
+            loading={loading}
+            loadingText="正在加载聚合工具列表..."
             emptyText="当前暂无已同步的聚合工具。请先在「MCP 后端」页面注册后端并点击同步按钮。"
             data={filtered}
             onRowClick={openDebugger}
