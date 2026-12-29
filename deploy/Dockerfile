@@ -3,7 +3,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Build Rust MCP Gateway & Skills Center server
 # -----------------------------------------------------------------------------
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:1-bookworm AS rust-builder
 
 WORKDIR /build/server
 RUN apt-get update && apt-get install -y --no-install-recommends \
