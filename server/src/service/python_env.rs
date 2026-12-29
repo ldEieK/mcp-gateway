@@ -55,23 +55,52 @@ if metadata is not None:
         except Exception:
             pass
 
-scripts = []
+NON_RUNTIME_DIRS = {"tests", "test", "examples", "example", "evals", "benchmarks", "docs"}
+
+def is_non_runtime_script(rel_path):
+    parts = rel_path.split("/")
+    for seg in parts[:-1]:
+        if seg.lower() in NON_RUNTIME_DIRS:
+            return True
+    fname = parts[-1].lower()
+    if fname == "conftest.py" or fname.startswith("test_") or fname.endswith("_test.py"):
+        return True
+    return False
+
+all_py_files = []
 imports = set()
 dynamic_warnings = []
 local_modules = set()
 
 for root, dirs, files in os.walk(skill_dir):
     dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+    for d in dirs:
+        local_modules.add(d)
+    rel_root = os.path.relpath(root, skill_dir).replace("\\", "/")
+    if rel_root != ".":
+        for seg in rel_root.split("/"):
+            if seg and seg != ".":
+                local_modules.add(seg)
     for f in files:
         if f.endswith(".py"):
             full = os.path.join(root, f)
             rel = os.path.relpath(full, skill_dir).replace("\\", "/")
-            scripts.append(rel)
+            all_py_files.append(rel)
             stem = os.path.splitext(f)[0]
             if stem and stem != "__init__":
                 local_modules.add(stem)
 
-for rel in sorted(scripts):
+runtime_scripts = [
+    r for r in all_py_files
+    if not is_non_runtime_script(r) and os.path.basename(r) != "__init__.py"
+]
+scan_targets = [r for r in all_py_files if not is_non_runtime_script(r)]
+if not scan_targets:
+    scan_targets = list(all_py_files)
+if not runtime_scripts and all_py_files:
+    runtime_scripts = [r for r in all_py_files if os.path.basename(r) != "__init__.py"] or list(all_py_files)
+
+for rel in sorted(scan_targets):
     full = os.path.join(skill_dir, rel)
     try:
         with open(full, "r", encoding="utf-8", errors="replace") as fh:
@@ -108,13 +137,15 @@ third_party = sorted([m for m in imports if m not in stdlib and m not in local_m
 
 print(json.dumps({
     "python_version": sys.version.split()[0],
-    "scripts": sorted(scripts),
+    "scripts": sorted(runtime_scripts),
     "stdlib": stdlib_used,
     "third_party_imports": third_party,
     "dynamic_warnings": dynamic_warnings,
     "installed": installed,
 }, ensure_ascii=False))
 "#;
+
+const GET_PIP_BOOTSTRAP_URL: &str = "https://bootstrap.pypa.io/get-pip.py";
 
 #[derive(Debug, Deserialize)]
 struct AstProbeOutput {
@@ -194,6 +225,25 @@ fn venv_python_path(venv_dir: &Path) -> PathBuf {
     }
 }
 
+/// Checks that a virtualenv both has its Python interpreter binary AND a working `pip` module.
+/// On Debian/Ubuntu without `python3-venv`, `python3 -m venv` leaves behind a half-initialized
+/// directory containing `bin/python` without `pip`; treating that directory as ready breaks later installs.
+async fn venv_has_pip(venv_py: &Path) -> bool {
+    if !venv_py.exists() {
+        return false;
+    }
+    match Command::new(venv_py)
+        .args(["-m", "pip", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+    {
+        Ok(st) => st.success(),
+        Err(_) => false,
+    }
+}
+
 pub fn resolve_skill_venv_dir(state: &AppState, skill_id: &str, version: &str) -> PathBuf {
     let safe_ver: String = version
         .chars()
@@ -233,7 +283,7 @@ pub async fn probe_python_overview(state: &AppState) -> Result<PythonRuntimeOver
 
     let shared_dir = state.config.shared_env_dir();
     let shared_py = venv_python_path(&shared_dir);
-    let shared_init = shared_py.exists();
+    let shared_init = venv_has_pip(&shared_py).await;
     let shared_packages = if shared_init {
         list_venv_packages(&shared_py).await.unwrap_or_default()
     } else {
@@ -354,7 +404,7 @@ pub async fn analyze_skill_dependencies(
     };
 
     let venv_py = venv_python_path(&target_venv_dir);
-    let probe_python = if venv_py.exists() {
+    let probe_python = if venv_has_pip(&venv_py).await {
         venv_py.to_string_lossy().to_string()
     } else {
         py_settings.python_bin.clone()
@@ -454,6 +504,16 @@ pub async fn analyze_skill_dependencies(
         });
     }
 
+    // If the target virtualenv is not initialized yet, ignore host system site-packages
+    // so all required third-party dependencies are properly installed into the virtualenv.
+    let target_installed = if venv_has_pip(&venv_py).await {
+        &ast_data.installed
+    } else {
+        // Empty installed map when target venv does not exist yet
+        static EMPTY_MAP: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+        EMPTY_MAP.get_or_init(HashMap::new)
+    };
+
     // Collect other skills' declared specs in shared mode to detect cross-skill version conflicts
     let peer_specs = load_other_shared_skill_specs(state, skill_id).await.unwrap_or_default();
 
@@ -462,10 +522,10 @@ pub async fn analyze_skill_dependencies(
 
     for (norm_key, (pkg_name, spec, source)) in &declared_reqs {
         covered_keys.insert(norm_key.clone());
-        let installed_ver = ast_data.installed.get(norm_key).cloned();
+        let installed_ver = target_installed.get(norm_key).cloned();
         let (category, conflict_detail) = evaluate_dep_status(
             norm_key,
-            &spec,
+            spec,
             installed_ver.as_deref(),
             &effective_strategy,
             &peer_specs,
@@ -495,10 +555,9 @@ pub async fn analyze_skill_dependencies(
         }
         covered_keys.insert(norm_key.clone());
 
-        let installed_ver = ast_data
-            .installed
+        let installed_ver = target_installed
             .get(&norm_key)
-            .or_else(|| ast_data.installed.get(&imp_key))
+            .or_else(|| target_installed.get(&imp_key))
             .cloned();
         let category = if installed_ver.is_some() {
             "satisfied".to_string()
@@ -588,7 +647,7 @@ fn evaluate_dep_status(
         if let Some((other_skill, other_spec)) = peer_specs.get(norm_key) {
             if !spec.is_empty() && !other_spec.is_empty() && spec != other_spec {
                 if let (Some(pin_a), Some(pin_b)) =
-                    ( spec.strip_prefix("=="), other_spec.strip_prefix("==") )
+                    (spec.strip_prefix("=="), other_spec.strip_prefix("=="))
                 {
                     if pin_a.trim() != pin_b.trim() {
                         return (
@@ -635,6 +694,152 @@ fn split_requirement_spec(raw: &str) -> (String, String) {
         ),
         None => (trimmed.to_string(), String::new()),
     }
+}
+
+/// Initializes a Python 3 virtualenv and verifies `pip` is usable inside it.
+/// Self-heals half-initialized virtualenvs and falls back to `--without-pip` + `get-pip.py`
+/// when minimal Debian/Ubuntu hosts lack `python3-venv` (`ensurepip`).
+async fn ensure_working_venv(
+    state: &AppState,
+    task_id: &str,
+    python_bin: &str,
+    pypi_index_url: &str,
+    venv_dir: &Path,
+    target_env: &str,
+    total_pkgs: i64,
+) -> Result<()> {
+    let venv_py = venv_python_path(venv_dir);
+    if venv_has_pip(&venv_py).await {
+        return Ok(());
+    }
+
+    if venv_dir.exists() {
+        let _ = tasks::append_task_log(
+            state,
+            task_id,
+            &format!(
+                "检测到虚拟环境 `{}` 未完整初始化（缺少 pip 模块），正在清理残余目录并重建...\n",
+                venv_dir.display()
+            ),
+        )
+        .await;
+        let _ = tokio::fs::remove_dir_all(venv_dir).await;
+    }
+
+    tasks::update_task_stage(
+        state,
+        task_id,
+        "running",
+        "creating_venv",
+        &format!("阶段 2/4：正在初始化 {} Python 3 虚拟环境...", target_env),
+        Some(25),
+        0,
+        total_pkgs,
+        &venv_dir.to_string_lossy(),
+        Some(&format!("执行 `{} -m venv {:?}`", python_bin, venv_dir)),
+    )
+    .await?;
+
+    let std_venv = Command::new(python_bin)
+        .args(["-m", "venv"])
+        .arg(venv_dir)
+        .output()
+        .await?;
+
+    if std_venv.status.success() && venv_has_pip(&venv_py).await {
+        return Ok(());
+    }
+
+    let std_err = String::from_utf8_lossy(&std_venv.stderr).trim().to_string();
+    let _ = tasks::append_task_log(
+        state,
+        task_id,
+        &format!(
+            "标准 `python -m venv` 未生成可用 pip（{}），尝试使用 `--without-pip` + 自动引导安装 pip...\n",
+            if std_err.is_empty() { "ensurepip 不可用" } else { &std_err }
+        ),
+    )
+    .await;
+
+    // Clean any half-created directory before running `--without-pip`
+    let _ = tokio::fs::remove_dir_all(venv_dir).await;
+    let bare_venv = Command::new(python_bin)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(venv_dir)
+        .output()
+        .await?;
+
+    if !bare_venv.status.success() || !venv_py.exists() {
+        let _ = tokio::fs::remove_dir_all(venv_dir).await;
+        let bare_err = String::from_utf8_lossy(&bare_venv.stderr).trim().to_string();
+        return Err(anyhow!(
+            "创建基础虚拟环境失败: {}（请在宿主机安装 `apt-get install -y python3-venv python3-pip`）",
+            if bare_err.is_empty() { &std_err } else { &bare_err }
+        ));
+    }
+
+    // Attempt 1: `ensurepip --upgrade`
+    let _ = Command::new(&venv_py)
+        .args(["-m", "ensurepip", "--upgrade"])
+        .output()
+        .await;
+    if venv_has_pip(&venv_py).await {
+        return Ok(());
+    }
+
+    // Attempt 2: Download official `get-pip.py` and bootstrap pip inside the new venv
+    let get_pip_script = state
+        .config
+        .tmp_dir()
+        .join(format!("get_pip_{}.py", Uuid::new_v4().simple()));
+    let bootstrap_res: Result<()> = async {
+        let resp = state
+            .http_client
+            .get(GET_PIP_BOOTSTRAP_URL)
+            .timeout(Duration::from_secs(45))
+            .send()
+            .await
+            .map_err(|e| anyhow!("下载 get-pip.py 失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("下载 get-pip.py 返回 HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().await?;
+        tokio::fs::write(&get_pip_script, &bytes).await?;
+
+        let mut cmd = Command::new(&venv_py);
+        cmd.arg(&get_pip_script)
+            .args(["--disable-pip-version-check", "--no-input"]);
+        if !pypi_index_url.is_empty() {
+            cmd.arg("-i").arg(pypi_index_url);
+        }
+        let out = cmd.output().await?;
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!("get-pip.py 引导失败: {err_txt}"));
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = tokio::fs::remove_file(&get_pip_script).await;
+
+    if let Err(boot_err) = bootstrap_res {
+        // Never leave a pip-less broken venv directory on disk
+        let _ = tokio::fs::remove_dir_all(venv_dir).await;
+        return Err(anyhow!(
+            "宿主机缺少 python3-venv/pip 模块且自动引导失败（{boot_err}）。请在服务器执行 `apt-get update && apt-get install -y python3-venv python3-pip` 后重试"
+        ));
+    }
+
+    if !venv_has_pip(&venv_py).await {
+        let _ = tokio::fs::remove_dir_all(venv_dir).await;
+        return Err(anyhow!(
+            "虚拟环境 pip 校验未通过，请在服务器执行 `apt-get update && apt-get install -y python3-venv python3-pip` 后重试"
+        ));
+    }
+
+    let _ = tasks::append_task_log(state, task_id, "✓ 虚拟环境 pip 自动引导完成\n").await;
+    Ok(())
 }
 
 /// Spawns a visible, persistent background task to install Python 3 dependencies for a skill.
@@ -750,40 +955,35 @@ pub async fn run_skill_deps_install(
         state.config.shared_env_dir()
     };
     let venv_py = venv_python_path(&venv_dir);
-    let newly_created_isolated = report.target_env == "isolated" && !venv_py.exists();
+    let newly_created_isolated = report.target_env == "isolated" && !venv_has_pip(&venv_py).await;
 
-    // Ensure virtualenv exists when needed
-    if !venv_py.exists() {
-        tasks::update_task_stage(
-            state,
-            task_id,
-            "running",
-            "creating_venv",
-            &format!("阶段 2/4：正在初始化 {} Python 3 虚拟环境...", report.target_env),
-            Some(25),
-            0,
-            to_install.len() as i64,
-            &venv_dir.to_string_lossy(),
-            Some(&format!("执行 `{} -m venv {:?}`", py_settings.python_bin, venv_dir)),
-        )
-        .await?;
+    if to_install.is_empty() && venv_has_pip(&venv_py).await {
+        update_skill_deps_record(state, skill_id, "satisfied", &report).await?;
+        tasks::finish_task_succeeded(state, task_id, "所有 Python 3 依赖均已满足，无需新安装包").await?;
+        return Ok(());
+    }
 
-        let venv_out = Command::new(&py_settings.python_bin)
-            .arg("-m")
-            .arg("venv")
-            .arg(&venv_dir)
-            .output()
-            .await?;
+    if to_install.is_empty() && report.items.is_empty() {
+        update_skill_deps_record(state, skill_id, "satisfied", &report).await?;
+        tasks::finish_task_succeeded(state, task_id, "该技能仅使用 Python 标准库，无需安装第三方依赖").await?;
+        return Ok(());
+    }
 
-        if !venv_out.status.success() {
-            let err = String::from_utf8_lossy(&venv_out.stderr).to_string();
-            if newly_created_isolated {
-                let _ = tokio::fs::remove_dir_all(&venv_dir).await;
-            }
-            update_skill_deps_record(state, skill_id, "failed", &report).await?;
-            tasks::finish_task_failed(state, task_id, "创建 Python 3 虚拟环境失败", &err).await?;
-            return Err(anyhow!(err));
-        }
+    if let Err(venv_err) = ensure_working_venv(
+        state,
+        task_id,
+        &py_settings.python_bin,
+        &py_settings.pypi_index_url,
+        &venv_dir,
+        &report.target_env,
+        to_install.len() as i64,
+    )
+    .await
+    {
+        let err_msg = venv_err.to_string();
+        update_skill_deps_record(state, skill_id, "failed", &report).await?;
+        tasks::finish_task_failed(state, task_id, "创建 Python 3 虚拟环境失败", &err_msg).await?;
+        return Err(venv_err);
     }
 
     if to_install.is_empty() {
@@ -874,8 +1074,8 @@ pub async fn run_skill_deps_install(
 
     let status = child.wait().await?;
     if !status.success() {
-        if newly_created_isolated {
-            // Discard incomplete isolated env so other skills/retries start clean
+        if newly_created_isolated || !venv_has_pip(&venv_py).await {
+            // Discard incomplete isolated env or broken pip-less env so retries start clean
             let _ = tokio::fs::remove_dir_all(&venv_dir).await;
         }
         let err_summary = if stderr_tail.is_empty() {
@@ -1019,7 +1219,7 @@ pub async fn execute_skill_script(
         state.config.shared_env_dir()
     };
     let venv_py = venv_python_path(&venv_dir);
-    let (python_exe, env_label) = if venv_py.exists() {
+    let (python_exe, env_label) = if venv_has_pip(&venv_py).await {
         (
             venv_py.to_string_lossy().to_string(),
             format!("{effective_env} ({})", venv_dir.display()),
@@ -1130,4 +1330,74 @@ pub async fn execute_skill_script(
         stderr: stderr_str,
         timed_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ast_analyzer_excludes_local_packages_and_tests_dir() {
+        let tmp = std::env::temp_dir().join(format!("mcp_gw_ast_test_{}", Uuid::new_v4().simple()));
+        let scripts_lib = tmp.join("scripts").join("lib");
+        let tests_dir = tmp.join("tests");
+        tokio::fs::create_dir_all(&scripts_lib).await.unwrap();
+        tokio::fs::create_dir_all(&tests_dir).await.unwrap();
+
+        tokio::fs::write(scripts_lib.join("__init__.py"), "").await.unwrap();
+        tokio::fs::write(scripts_lib.join("paramiko_client.py"), "import os\nimport paramiko\n")
+            .await
+            .unwrap();
+        tokio::fs::write(
+            tmp.join("scripts").join("ssh_exec.py"),
+            "import json\nfrom scripts.lib.paramiko_client import paramiko\nfrom lib import paramiko_client\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(tests_dir.join("__init__.py"), "").await.unwrap();
+        tokio::fs::write(tests_dir.join("support.py"), "class Dummy: pass\n")
+            .await
+            .unwrap();
+        tokio::fs::write(
+            tests_dir.join("test_ssh.py"),
+            "import pytest\nfrom tests.support import Dummy\n",
+        )
+        .await
+        .unwrap();
+
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(AST_ANALYZER_PY)
+            .arg(&tmp)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "AST script failed: {}", String::from_utf8_lossy(&out.stderr));
+
+        let parsed: AstProbeOutput = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed.third_party_imports, vec!["paramiko".to_string()]);
+        assert!(parsed.scripts.contains(&"scripts/ssh_exec.py".to_string()));
+        assert!(!parsed.scripts.iter().any(|s| s.starts_with("tests/")));
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn venv_has_pip_rejects_missing_and_pipless_venv() {
+        let tmp = std::env::temp_dir().join(format!("mcp_gw_venv_test_{}", Uuid::new_v4().simple()));
+        let py = venv_python_path(&tmp);
+        assert!(!venv_has_pip(&py).await);
+
+        let st = Command::new("python3")
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&tmp)
+            .status()
+            .await
+            .unwrap();
+        assert!(st.success());
+        assert!(py.exists());
+        assert!(!venv_has_pip(&py).await);
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
 }
