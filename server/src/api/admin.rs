@@ -268,7 +268,15 @@ async fn api_update_backend(
     Path(backend_id): Path<String>,
     Json(mut input): Json<UpsertBackendInput>,
 ) -> AppResult<Json<ApiResponse<Value>>> {
-    input.backend_id = backend_id;
+    let requested_id = input.backend_id.trim().to_string();
+    let mut renamed_from: Option<String> = None;
+    if !requested_id.is_empty() && requested_id != backend_id {
+        let migrated = migrate_backend_id(&state, &backend_id, &requested_id, true).await?;
+        renamed_from = Some(backend_id);
+        input.backend_id = migrated.backend_id;
+    } else {
+        input.backend_id = backend_id;
+    }
     let updated = upsert_backend(&state, input, false).await?;
     record_audit(
         &state.storage,
@@ -276,7 +284,7 @@ async fn api_update_backend(
         "backend.update",
         "mcp_backend",
         &updated.backend_id,
-        &json!({ "display_name": updated.display_name }),
+        &json!({ "display_name": updated.display_name, "renamed_from": renamed_from }),
     )
     .await;
     Ok(ApiResponse::ok(json!(updated)))

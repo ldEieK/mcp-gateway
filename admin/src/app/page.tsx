@@ -154,7 +154,7 @@ export default function DashboardPage() {
                 )}
               </div>
               <p className="text-xs text-[var(--text-muted)]">
-                管理 API 与 MCP 协议入口严格隔离；工具自动按 `&#123;backend_id&#125;__&#123;original_tool_name&#125;` 聚合分发
+                管理 API 与 MCP 协议入口严格隔离；工具自动按 `&#123;backend_id&#125;_&#123;original_tool_name&#125;` 聚合分发
               </p>
             </div>
 

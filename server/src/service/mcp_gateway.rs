@@ -772,7 +772,7 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
                 state,
                 task_id,
                 &format!(
-                    "连接正常（{}），成功同步 {} 个工具至前缀 `{}__*`",
+                    "连接正常（{}），成功同步 {} 个工具至前缀 `{}_*`",
                     server_info,
                     raw_tools.len(),
                     backend_id
@@ -1296,7 +1296,7 @@ async fn run_stdio_exchange(
         .map_err(|_| anyhow!("stdio MCP 交互超时 ({} ms)", cfg.timeout_ms))?
 }
 
-/// Resolves a gateway tool name (`{backend_id}__{tool_name}` or an aliased `{old_id}__{tool_name}`)
+/// Resolves a gateway tool name (`{backend_id}_{tool_name}`, aliased `{old_id}_{tool_name}`, or legacy `__`)
 /// and invokes the target backend with fault isolation, concurrency control, timeout, and redacted logging.
 pub async fn route_and_call_tool(
     state: &AppState,
@@ -1307,68 +1307,102 @@ pub async fn route_and_call_tool(
     protocol_version: &str,
 ) -> Result<Value, (i32, String)> {
     let started = Instant::now();
-    let Some((prefix, suffix)) = split_gateway_tool_name(gateway_tool_name) else {
-        return Err((
-            -32602,
-            format!(
-                "无效的工具名 `{gateway_tool_name}`：缺少命名空间前缀（格式应为 `{{backend_id}}__{{tool_name}}`）"
-            ),
-        ));
-    };
 
-    // Resolve direct backend_id or compatibility migration alias
-    let resolved_backend_id: String = match sqlx::query_as::<_, (String,)>(
-        "SELECT backend_id FROM mcp_backends WHERE backend_id = ?",
+    // 1. Direct exact lookup in mcp_tools (unambiguous even when backend_id itself contains `_`)
+    let direct_row = sqlx::query(
+        "SELECT backend_id, original_name, enabled FROM mcp_tools WHERE gateway_name = ? LIMIT 1",
     )
-    .bind(prefix)
-    .fetch_optional(&state.storage.pool)
-    .await
-    {
-        Ok(Some((bid,))) => bid,
-        Ok(None) => {
-            match sqlx::query_as::<_, (String,)>(
-                "SELECT target_backend_id FROM backend_aliases WHERE old_backend_id = ?",
-            )
-            .bind(prefix)
-            .fetch_optional(&state.storage.pool)
-            .await
-            {
-                Ok(Some((target,))) => target,
-                _ => {
-                    return Err((
-                        -32602,
-                        format!("目标后端 `{prefix}` 未注册或已下线"),
-                    ));
-                }
-            }
-        }
-        Err(e) => return Err((-32603, format!("查询路由表失败: {e}"))),
-    };
-
-    let canonical_gw_name = format!("{resolved_backend_id}__{suffix}");
-    let tool_row = sqlx::query(
-        "SELECT original_name, enabled FROM mcp_tools WHERE backend_id = ? AND gateway_name = ?",
-    )
-    .bind(&resolved_backend_id)
-    .bind(&canonical_gw_name)
+    .bind(gateway_tool_name)
     .fetch_optional(&state.storage.pool)
     .await
     .map_err(|e| (-32603, format!("查询工具定义失败: {e}")))?;
 
-    let original_tool_name = match tool_row {
-        Some(r) => {
-            let en: i64 = r.try_get("enabled").unwrap_or(1);
-            if en == 0 {
-                return Err((-32602, format!("工具 `{canonical_gw_name}` 已被管理员停用")));
-            }
-            r.try_get::<String, _>("original_name")
-                .unwrap_or_else(|_| suffix.to_string())
+    let (resolved_backend_id, original_tool_name) = if let Some(r) = direct_row {
+        let en: i64 = r.try_get("enabled").unwrap_or(1);
+        if en == 0 {
+            return Err((-32602, format!("工具 `{gateway_tool_name}` 已被管理员停用")));
         }
-        None => {
-            return Err((
-                -32602,
-                format!("工具 `{gateway_tool_name}` 不存在于后端 `{resolved_backend_id}`（请先刷新后端工具清单）"),
-            ));
+        let bid: String = r.try_get("backend_id").map_err(|e| (-32603, e.to_string()))?;
+        let orig: String = r.try_get("original_name").map_err(|e| (-32603, e.to_string()))?;
+        (bid, orig)
+    } else {
+        // 2. Fallback: match migrated backend_aliases (longest old_backend_id first) or legacy `{backend_id}__{tool}`
+        let mut matched: Option<(String, String)> = None;
+
+        let aliases: Vec<(String, String)> = sqlx::query_as(
+            "SELECT old_backend_id, target_backend_id FROM backend_aliases ORDER BY LENGTH(old_backend_id) DESC",
+        )
+        .fetch_all(&state.storage.pool)
+        .await
+        .map_err(|e| (-32603, format!("查询别名路由表失败: {e}")))?;
+
+        for (old_id, target_id) in aliases {
+            let suffix_opt = gateway_tool_name
+                .strip_prefix(&format!("{old_id}__"))
+                .or_else(|| gateway_tool_name.strip_prefix(&format!("{old_id}_")));
+            if let Some(suffix) = suffix_opt {
+                if !suffix.is_empty() {
+                    let candidate = build_gateway_tool_name(&target_id, suffix);
+                    if let Some(r) = sqlx::query(
+                        "SELECT original_name, enabled FROM mcp_tools WHERE backend_id = ? AND gateway_name = ? LIMIT 1",
+                    )
+                    .bind(&target_id)
+                    .bind(&candidate)
+                    .fetch_optional(&state.storage.pool)
+                    .await
+                    .map_err(|e| (-32603, format!("查询工具定义失败: {e}")))?
+                    {
+                        let en: i64 = r.try_get("enabled").unwrap_or(1);
+                        if en == 0 {
+                            return Err((-32602, format!("工具 `{candidate}` 已被管理员停用")));
+                        }
+                        let orig: String = r.try_get("original_name").unwrap_or_else(|_| suffix.to_string());
+                        matched = Some((target_id, orig));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if matched.is_none() {
+            if let Some((legacy_bid, legacy_suffix)) = gateway_tool_name.split_once("__") {
+                let candidate = build_gateway_tool_name(legacy_bid, legacy_suffix);
+                if let Some(r) = sqlx::query(
+                    "SELECT backend_id, original_name, enabled FROM mcp_tools WHERE backend_id = ? AND gateway_name = ? LIMIT 1",
+                )
+                .bind(legacy_bid)
+                .bind(&candidate)
+                .fetch_optional(&state.storage.pool)
+                .await
+                .map_err(|e| (-32603, format!("查询工具定义失败: {e}")))?
+                {
+                    let en: i64 = r.try_get("enabled").unwrap_or(1);
+                    if en == 0 {
+                        return Err((-32602, format!("工具 `{candidate}` 已被管理员停用")));
+                    }
+                    let bid: String = r.try_get("backend_id").map_err(|e| (-32603, e.to_string()))?;
+                    let orig: String = r.try_get("original_name").unwrap_or_else(|_| legacy_suffix.to_string());
+                    matched = Some((bid, orig));
+                }
+            }
+        }
+
+        match matched {
+            Some(pair) => pair,
+            None => {
+                if split_gateway_tool_name(gateway_tool_name).is_none() {
+                    return Err((
+                        -32602,
+                        format!(
+                            "无效的工具名 `{gateway_tool_name}`：缺少命名空间前缀（格式应为 `{{backend_id}}_{{tool_name}}`）"
+                        ),
+                    ));
+                }
+                return Err((
+                    -32602,
+                    format!("工具 `{gateway_tool_name}` 不存在或对应后端未注册/未同步（请先刷新后端工具清单）"),
+                ));
+            }
         }
     };
 

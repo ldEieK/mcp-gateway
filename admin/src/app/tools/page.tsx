@@ -109,7 +109,7 @@ export default function ToolsPage() {
               icon: Server,
             },
           ]}
-          searchPlaceholder="搜索网关工具名 (如 github__search_repositories)、原工具名或描述..."
+          searchPlaceholder="搜索网关工具名 (如 github_search_repositories)、原工具名或描述..."
           searchValue={search}
           onSearchChange={setSearch}
           filterGroups={[{ label: "按来源后端筛选", options: ["全部后端", ...backendNames] }]}

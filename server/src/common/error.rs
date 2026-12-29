@@ -5,7 +5,7 @@ use axum::{
 };
 use serde::Serialize;
 
-pub const TOOL_NAMESPACE_SEP: &str = "__";
+pub const TOOL_NAMESPACE_SEP: &str = "_";
 
 #[derive(Debug, Serialize)]
 pub struct ApiResponse<T: Serialize> {
@@ -70,18 +70,13 @@ impl IntoResponse for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
-/// Validates `backend_id`: lowercase ASCII letters, digits, single `_` or `-`, 1..=48 chars.
-/// Explicitly forbids consecutive `__` so `{backend_id}__{original_tool_name}` is unambiguous and reversible.
+/// Validates `backend_id`: lowercase ASCII letters, digits, `_` or `-`, 1..=48 chars.
+/// Gateway tool names are formed as `{backend_id}_{original_tool_name}` and resolved directly via `mcp_tools`.
 pub fn validate_backend_id(raw: &str) -> AppResult<String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 48 {
         return Err(AppError::BadRequest(
             "backend_id 长度须在 1~48 字符之间".to_string(),
-        ));
-    }
-    if s.contains(TOOL_NAMESPACE_SEP) {
-        return Err(AppError::BadRequest(
-            "backend_id 不能包含双下划线 `__`（保留作网关工具命名空间分隔符）".to_string(),
         ));
     }
     let mut chars = s.chars();
@@ -167,11 +162,10 @@ mod tests {
     fn test_backend_id_and_tool_namespace() {
         assert!(validate_backend_id("github").is_ok());
         assert!(validate_backend_id("fs-local_1").is_ok());
-        assert!(validate_backend_id("bad__id").is_err());
         assert!(validate_backend_id("Upper").is_err());
 
         let gw = build_gateway_tool_name("github", "search_repositories");
-        assert_eq!(gw, "github__search_repositories");
+        assert_eq!(gw, "github_search_repositories");
         assert_eq!(
             split_gateway_tool_name(&gw),
             Some(("github", "search_repositories"))

@@ -288,7 +288,7 @@ fn build_server_info() -> Value {
     })
 }
 
-const GATEWAY_INSTRUCTIONS: &str = "Unified MCP Gateway aggregating downstream MCP servers (`{backend_id}__{tool_name}`) and Agent Skills. Supports both MCP 2026-07-28 Skills extension (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get`, `resources/read`, `resources/directory/read`) and legacy Prompts/Resources (`prompts/list`, `prompts/get`, `resources/list`, `resources/read`).";
+const GATEWAY_INSTRUCTIONS: &str = "Unified MCP Gateway aggregating downstream MCP servers (`{backend_id}_{tool_name}`) and Agent Skills. Supports both MCP 2026-07-28 Skills extension (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get`, `resources/read`, `resources/directory/read`) and legacy Prompts/Resources (`prompts/list`, `prompts/get`, `resources/list`, `resources/read`).";
 
 async fn dispatch_single_rpc(
     state: &AppState,

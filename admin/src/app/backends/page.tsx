@@ -556,7 +556,7 @@ export default function BackendsPage() {
                         </button>
                       ) : (
                         <p className="text-[11px] text-[var(--text-muted)] truncate">
-                          前缀: {b.backend_id}__*
+                          前缀: {b.backend_id}_*
                         </p>
                       )}
                     </div>
@@ -638,7 +638,7 @@ export default function BackendsPage() {
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? `编辑 MCP 后端 · ${editing.backend_id}` : "新增下游 MCP 后端"}
-        subtitle="网关将自动按 `{backend_id}__{original_tool_name}` 生成稳定工具名，避免多后端工具重名冲突"
+        subtitle="网关将自动按 `{backend_id}_{original_tool_name}` 生成稳定工具名，避免多后端工具重名冲突"
         size="7xl"
         height="xl"
         footer={
@@ -672,14 +672,19 @@ export default function BackendsPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
                 <label className="block text-xs text-theme mb-1.5">
-                  稳定后端 ID (`backend_id`)
+                  后端 ID / 工具前缀 (`backend_id`)
                 </label>
                 <GlassInput
-                  disabled={Boolean(editing)}
                   placeholder="如：github / filesystem / fetch"
                   value={form.backend_id}
                   onChange={(e) => setForm({ ...form, backend_id: e.target.value.toLowerCase() })}
                 />
+                {editing && form.backend_id.trim() !== editing.backend_id && (
+                  <p className="mt-1 text-[11px] text-amber-300/90">
+                    保存后将把前缀由 <code className="font-mono">{editing.backend_id}_</code> 迁移为{" "}
+                    <code className="font-mono">{form.backend_id.trim() || "?"}_</code>，并自动保留旧前缀兼容路由
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs text-theme mb-1.5">显示名称</label>
@@ -1029,10 +1034,10 @@ export default function BackendsPage() {
                   ...(form.transport_type === "http"
                     ? { request_headers: previewHeaders }
                     : {}),
-                  namespace_rule: `${form.backend_id || "example"}__{original_tool_name}`,
+                  namespace_rule: `${form.backend_id || "example"}_{original_tool_name}`,
                   example_mapping: {
                     downstream_tool: "search_repositories",
-                    gateway_exposed_tool: `${form.backend_id || "example"}__search_repositories`,
+                    gateway_exposed_tool: `${form.backend_id || "example"}_search_repositories`,
                   },
                   fault_isolation: {
                     timeout_ms: form.timeout_ms,

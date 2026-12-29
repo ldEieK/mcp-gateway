@@ -223,6 +223,22 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    // Migration v3: switch gateway tool namespace separator from `__` to `_` for existing cached tools
+    sqlx::query(
+        "UPDATE mcp_tools
+         SET gateway_name = backend_id || '_' || SUBSTR(gateway_name, LENGTH(backend_id) + 3)
+         WHERE SUBSTR(gateway_name, 1, LENGTH(backend_id) + 2) = backend_id || '__'",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (3, 'switch_tool_namespace_sep_to_single_underscore', ?)",
+    )
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
     // Recover any tasks interrupted by an earlier server shutdown/crash so UI shows accurate 'unknown' status
     sqlx::query(
         "UPDATE background_tasks
