@@ -6,8 +6,13 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      release_version:
+        description: "版本号（例如 v0.0.1；填写后自动打 tag、构建镜像并发布 GitHub Release；留空则仅构建镜像）"
+        required: false
+        default: ""
+        type: string
       image_tag:
-        description: "自定义镜像标签（手动触发时生效，默认 latest）"
+        description: "自定义镜像标签（仅当 release_version 留空时生效，默认 latest）"
         required: false
         default: "latest"
         type: string
@@ -39,23 +44,49 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       repo_lower: ${{ steps.repo.outputs.name }}
-      version_tag: ${{ steps.ver.outputs.tag }}
+      release_tag: ${{ steps.ver.outputs.release_tag }}
+      version_tag: ${{ steps.ver.outputs.version_tag }}
+      major_minor: ${{ steps.ver.outputs.major_minor }}
+      is_release: ${{ steps.ver.outputs.is_release }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set lowercase image name and version tag
+      - name: Set lowercase image name
         id: repo
         run: |
           echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve version tag
+      - name: Resolve release & version tags
         id: ver
+        env:
+          INPUT_RELEASE: ${{ inputs.release_version }}
+          INPUT_TAG: ${{ inputs.image_tag }}
         run: |
+          RELEASE_TAG=""
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_RELEASE" ]; then
+            if [[ "$INPUT_RELEASE" == v* ]]; then
+              RELEASE_TAG="$INPUT_RELEASE"
+            else
+              RELEASE_TAG="v${INPUT_RELEASE}"
+            fi
+          fi
+
+          if [ -n "$RELEASE_TAG" ]; then
+            VER="${RELEASE_TAG#v}"
+            MAJOR_MINOR="$(echo "$VER" | awk -F. '{if (NF>=2) print $1"."$2; else print $1}')"
+            echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+            echo "version_tag=${VER}" >> "$GITHUB_OUTPUT"
+            echo "major_minor=${MAJOR_MINOR}" >> "$GITHUB_OUTPUT"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=${{ inputs.image_tag || 'latest' }}" >> "$GITHUB_OUTPUT"
+            TAG="${INPUT_TAG:-latest}"
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+            echo "version_tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "major_minor=" >> "$GITHUB_OUTPUT"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check optional Docker Hub push
@@ -100,11 +131,10 @@ jobs:
             ${{ env.REGISTRY }}/${{ steps.repo.outputs.name }}
             ${{ steps.dockerhub.outputs.enabled == 'true' && format('{0}/mcp-gateway', secrets.DOCKERHUB_USERNAME) || '' }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && (inputs.image_tag == '' || inputs.image_tag == 'latest')) }}
-            type=raw,value=${{ inputs.image_tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.image_tag != '' && inputs.image_tag != 'latest' }}
+            type=raw,value=${{ steps.ver.outputs.version_tag }},enable=${{ steps.ver.outputs.version_tag != '' && steps.ver.outputs.version_tag != 'latest' }}
+            type=raw,value=${{ steps.ver.outputs.major_minor }},enable=${{ steps.ver.outputs.is_release == 'true' && steps.ver.outputs.major_minor != '' && !contains(steps.ver.outputs.release_tag, '-') }}
+            type=raw,value=latest,enable=${{ (steps.ver.outputs.is_release == 'true' && !contains(steps.ver.outputs.release_tag, '-')) || (steps.ver.outputs.is_release == 'false' && (steps.ver.outputs.version_tag == '' || steps.ver.outputs.version_tag == 'latest')) }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
@@ -126,14 +156,14 @@ jobs:
           {
             echo "### Docker 镜像构建与推送完成"
             echo ""
-            echo "**GHCR 镜像地址：** \`ghcr.io/${{ steps.repo.outputs.name }}:${{ steps.ver.outputs.tag }}\`"
+            echo "**GHCR 镜像地址：** \`ghcr.io/${{ steps.repo.outputs.name }}:${{ steps.ver.outputs.version_tag }}\`"
             echo "**Latest 标签：** \`ghcr.io/${{ steps.repo.outputs.name }}:latest\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
     name: Create GitHub Release
     needs: build-and-push
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build-and-push.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -141,13 +171,20 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Publish GitHub Release
+      - name: Ensure Git tag exists & Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.build-and-push.outputs.release_tag }}
           VER: ${{ needs.build-and-push.outputs.version_tag }}
           REPO_LOWER: ${{ needs.build-and-push.outputs.repo_lower }}
         run: |
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
           NOTES_FILE="/tmp/release-notes.md"
           cat << NOTES > "$NOTES_FILE"
           ## Docker 镜像
