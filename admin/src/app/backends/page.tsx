@@ -642,7 +642,7 @@ export default function BackendsPage() {
         size="7xl"
         height="xl"
         footer={
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center justify-end gap-2.5">
             <GlassButton
               variant="default"
               onClick={handleTestConnection}
@@ -658,14 +658,12 @@ export default function BackendsPage() {
                 </>
               )}
             </GlassButton>
-            <div className="flex items-center gap-2.5">
-              <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
-                取消
-              </GlassButton>
-              <GlassButton variant="primary" onClick={handleSave} disabled={saving}>
-                {saving ? "保存中..." : "保存后端配置"}
-              </GlassButton>
-            </div>
+            <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
+              取消
+            </GlassButton>
+            <GlassButton variant="primary" onClick={handleSave} disabled={saving}>
+              {saving ? "保存中..." : "保存后端配置"}
+            </GlassButton>
           </div>
         }
       >
