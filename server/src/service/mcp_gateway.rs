@@ -53,6 +53,10 @@ pub struct UpsertBackendInput {
     #[serde(default)]
     pub clear_auth: bool,
     #[serde(default)]
+    pub custom_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub clear_custom_headers: bool,
+    #[serde(default)]
     pub env_vars: HashMap<String, String>,
     #[serde(default)]
     pub clear_env: bool,
@@ -134,7 +138,31 @@ pub async fn list_backends(state: &AppState) -> Result<Vec<McpBackend>> {
         let tags_str: String = r.try_get("tags_json")?;
         let args_str: String = r.try_get("args_json")?;
         let auth_enc: String = r.try_get("auth_header_encrypted")?;
+        let headers_enc: String = r
+            .try_get::<String, _>("custom_headers_encrypted")
+            .unwrap_or_default();
         let env_enc: String = r.try_get("env_encrypted")?;
+
+        let mut custom_header_keys: Vec<String> = if headers_enc.is_empty() {
+            Vec::new()
+        } else {
+            let plain = state
+                .storage
+                .crypto
+                .decrypt_str(&headers_enc)
+                .unwrap_or_default();
+            serde_json::from_str::<HashMap<String, String>>(&plain)
+                .map(|m| m.into_keys().collect())
+                .unwrap_or_default()
+        };
+        if !auth_enc.is_empty()
+            && !custom_header_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case("authorization"))
+        {
+            custom_header_keys.push("Authorization".to_string());
+        }
+        custom_header_keys.sort();
 
         out.push(McpBackend {
             display_name: r.try_get("display_name")?,
@@ -144,8 +172,12 @@ pub async fn list_backends(state: &AppState) -> Result<Vec<McpBackend>> {
             endpoint_url: r.try_get("endpoint_url")?,
             command: r.try_get("command")?,
             args: serde_json::from_str(&args_str).unwrap_or_default(),
-            has_auth_header: !auth_enc.is_empty(),
+            has_auth_header: !auth_enc.is_empty()
+                || custom_header_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("authorization")),
             has_env_secrets: !env_enc.is_empty(),
+            custom_header_keys,
             protocol_version: r.try_get("protocol_version")?,
             timeout_ms: r.try_get("timeout_ms")?,
             max_retries: r.try_get("max_retries")?,
@@ -192,7 +224,7 @@ pub async fn upsert_backend(
     }
 
     let existing = sqlx::query(
-        "SELECT auth_header_encrypted, env_encrypted FROM mcp_backends WHERE backend_id = ?",
+        "SELECT auth_header_encrypted, custom_headers_encrypted, env_encrypted FROM mcp_backends WHERE backend_id = ?",
     )
     .bind(&backend_id)
     .fetch_optional(&state.storage.pool)
@@ -221,13 +253,15 @@ pub async fn upsert_backend(
         }
     }
 
-    let (prev_auth, prev_env) = match existing {
+    let (prev_auth, prev_headers, prev_env) = match existing {
         Some(r) => (
             r.try_get::<String, _>("auth_header_encrypted")
                 .unwrap_or_default(),
+            r.try_get::<String, _>("custom_headers_encrypted")
+                .unwrap_or_default(),
             r.try_get::<String, _>("env_encrypted").unwrap_or_default(),
         ),
-        None => (String::new(), String::new()),
+        None => (String::new(), String::new(), String::new()),
     };
 
     let auth_enc = if input.clear_auth {
@@ -240,6 +274,33 @@ pub async fn upsert_backend(
             .map_err(AppError::Internal)?
     } else {
         prev_auth
+    };
+
+    let cleaned_headers: HashMap<String, String> = input
+        .custom_headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() || vt.is_empty() {
+                None
+            } else {
+                Some((kt.to_string(), vt.to_string()))
+            }
+        })
+        .collect();
+
+    let headers_enc = if input.clear_custom_headers {
+        String::new()
+    } else if !cleaned_headers.is_empty() {
+        let s = serde_json::to_string(&cleaned_headers).unwrap_or_else(|_| "{}".to_string());
+        state
+            .storage
+            .crypto
+            .encrypt_str(&s)
+            .map_err(AppError::Internal)?
+    } else {
+        prev_headers
     };
 
     let env_enc = if input.clear_env {
@@ -263,10 +324,10 @@ pub async fn upsert_backend(
     sqlx::query(
         "INSERT INTO mcp_backends (
             backend_id, display_name, description, tags_json, transport_type,
-            endpoint_url, command, args_json, env_encrypted, auth_header_encrypted,
+            endpoint_url, command, args_json, env_encrypted, auth_header_encrypted, custom_headers_encrypted,
             protocol_version, timeout_ms, max_retries, concurrency_limit,
             enabled, health_status, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', '', ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', '', ?, ?)
          ON CONFLICT(backend_id) DO UPDATE SET
             display_name = excluded.display_name,
             description = excluded.description,
@@ -277,6 +338,7 @@ pub async fn upsert_backend(
             args_json = excluded.args_json,
             env_encrypted = excluded.env_encrypted,
             auth_header_encrypted = excluded.auth_header_encrypted,
+            custom_headers_encrypted = excluded.custom_headers_encrypted,
             protocol_version = excluded.protocol_version,
             timeout_ms = excluded.timeout_ms,
             max_retries = excluded.max_retries,
@@ -294,6 +356,7 @@ pub async fn upsert_backend(
     .bind(serde_json::to_string(&input.args).unwrap_or_else(|_| "[]".to_string()))
     .bind(&env_enc)
     .bind(&auth_enc)
+    .bind(&headers_enc)
     .bind(input.protocol_version.trim())
     .bind(timeout_ms)
     .bind(max_retries)
@@ -418,11 +481,11 @@ pub async fn migrate_backend_id(
     sqlx::query(
         "INSERT INTO mcp_backends (
             backend_id, display_name, description, tags_json, transport_type,
-            endpoint_url, command, args_json, env_encrypted, auth_header_encrypted,
+            endpoint_url, command, args_json, env_encrypted, auth_header_encrypted, custom_headers_encrypted,
             protocol_version, timeout_ms, max_retries, concurrency_limit,
             enabled, health_status, last_connected_at, last_synced_at, last_error,
             created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&new_id)
     .bind(row.try_get::<String, _>("display_name")?)
@@ -434,6 +497,7 @@ pub async fn migrate_backend_id(
     .bind(row.try_get::<String, _>("args_json")?)
     .bind(row.try_get::<String, _>("env_encrypted")?)
     .bind(row.try_get::<String, _>("auth_header_encrypted")?)
+    .bind(row.try_get::<String, _>("custom_headers_encrypted").unwrap_or_default())
     .bind(row.try_get::<String, _>("protocol_version")?)
     .bind(row.try_get::<i64, _>("timeout_ms")?)
     .bind(row.try_get::<i64, _>("max_retries")?)
@@ -752,6 +816,7 @@ struct BackendConnConfig {
     command: String,
     args: Vec<String>,
     auth_header: String,
+    custom_headers: HashMap<String, String>,
     env_vars: HashMap<String, String>,
     protocol_version: String,
     timeout_ms: u64,
@@ -767,10 +832,19 @@ async fn load_backend_conn_config(state: &AppState, backend_id: &str) -> Result<
         .ok_or_else(|| anyhow!("后端 `{backend_id}` 不存在"))?;
 
     let auth_enc: String = row.try_get("auth_header_encrypted")?;
+    let headers_enc: String = row
+        .try_get::<String, _>("custom_headers_encrypted")
+        .unwrap_or_default();
     let env_enc: String = row.try_get("env_encrypted")?;
     let args_str: String = row.try_get("args_json")?;
 
     let auth_header = state.storage.crypto.decrypt_str(&auth_enc).unwrap_or_default();
+    let custom_headers: HashMap<String, String> = if headers_enc.is_empty() {
+        HashMap::new()
+    } else {
+        let plain = state.storage.crypto.decrypt_str(&headers_enc).unwrap_or_default();
+        serde_json::from_str(&plain).unwrap_or_default()
+    };
     let env_vars: HashMap<String, String> = if env_enc.is_empty() {
         HashMap::new()
     } else {
@@ -785,6 +859,7 @@ async fn load_backend_conn_config(state: &AppState, backend_id: &str) -> Result<
         command: row.try_get("command")?,
         args: serde_json::from_str(&args_str).unwrap_or_default(),
         auth_header,
+        custom_headers,
         env_vars,
         protocol_version: row.try_get("protocol_version")?,
         timeout_ms: (row.try_get::<i64, _>("timeout_ms")?.max(1000)) as u64,
@@ -913,7 +988,23 @@ async fn send_http_jsonrpc(
     if let Some(sid) = session_id {
         req = req.header("Mcp-Session-Id", sid);
     }
-    if !cfg.auth_header.is_empty() {
+    let mut has_custom_auth = false;
+    for (k, v) in &cfg.custom_headers {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding") {
+            continue;
+        }
+        if lower == "authorization" {
+            has_custom_auth = true;
+        }
+        req = req.header(key, val);
+    }
+    if !has_custom_auth && !cfg.auth_header.is_empty() {
         let header_val = if cfg.auth_header.contains(' ') {
             cfg.auth_header.clone()
         } else {

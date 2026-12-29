@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS mcp_backends (
     args_json TEXT NOT NULL DEFAULT '[]',
     env_encrypted TEXT NOT NULL DEFAULT '',
     auth_header_encrypted TEXT NOT NULL DEFAULT '',
+    custom_headers_encrypted TEXT NOT NULL DEFAULT '',
     protocol_version TEXT NOT NULL DEFAULT '2026-07-28',
     timeout_ms INTEGER NOT NULL DEFAULT 30000,
     max_retries INTEGER NOT NULL DEFAULT 1,
@@ -150,7 +151,8 @@ CREATE TABLE IF NOT EXISTS background_tasks (
     payload_json TEXT NOT NULL DEFAULT '{}',
     started_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    archived INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_background_tasks_updated ON background_tasks(updated_at DESC);
@@ -188,6 +190,34 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (1, 'initial_mcp_gateway_and_skills_schema', ?)",
+    )
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    // Idempotent column migrations for existing databases
+    let backend_cols: Vec<(i64, String)> =
+        sqlx::query_as("SELECT cid, name FROM pragma_table_info('mcp_backends')")
+            .fetch_all(pool)
+            .await?;
+    if !backend_cols.iter().any(|(_, name)| name == "custom_headers_encrypted") {
+        sqlx::query("ALTER TABLE mcp_backends ADD COLUMN custom_headers_encrypted TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+
+    let task_cols: Vec<(i64, String)> =
+        sqlx::query_as("SELECT cid, name FROM pragma_table_info('background_tasks')")
+            .fetch_all(pool)
+            .await?;
+    if !task_cols.iter().any(|(_, name)| name == "archived") {
+        sqlx::query("ALTER TABLE background_tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
+    }
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (2, 'add_backend_custom_headers_and_task_archive', ?)",
     )
     .bind(&now)
     .execute(pool)

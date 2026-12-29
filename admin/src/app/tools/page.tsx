@@ -113,6 +113,7 @@ export default function ToolsPage() {
           searchValue={search}
           onSearchChange={setSearch}
           filterGroups={[{ label: "按来源后端筛选", options: ["全部后端", ...backendNames] }]}
+          selectedFilter={backendFilter}
           onFilterSelect={setBackendFilter}
           extraActions={
             <GlassButton size="sm" onClick={load} disabled={loading}>

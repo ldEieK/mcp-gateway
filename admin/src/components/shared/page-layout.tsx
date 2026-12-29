@@ -10,6 +10,7 @@ interface PageLayoutProps {
   searchValue: string
   onSearchChange: (value: string) => void
   filterGroups: FilterGroup[]
+  selectedFilter?: string
   onFilterSelect?: (value: string) => void
   extraActions?: ReactNode
   addButtonLabel?: string
@@ -23,6 +24,7 @@ export function PageLayout({
   searchValue,
   onSearchChange,
   filterGroups,
+  selectedFilter,
   onFilterSelect,
   extraActions,
   addButtonLabel,
@@ -37,6 +39,7 @@ export function PageLayout({
         searchValue={searchValue}
         onSearchChange={onSearchChange}
         filterGroups={filterGroups}
+        selectedFilter={selectedFilter}
         onFilterSelect={onFilterSelect}
         extraActions={extraActions}
         addButtonLabel={addButtonLabel}

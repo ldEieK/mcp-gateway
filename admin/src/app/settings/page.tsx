@@ -316,7 +316,7 @@ export default function SettingsPage() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="space-y-4 max-w-xl">
                   <div>
                     <label className="block text-xs text-theme mb-1.5">当前管理员密码</label>
                     <GlassInput

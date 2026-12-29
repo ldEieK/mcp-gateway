@@ -306,6 +306,7 @@ export default function SkillsPage() {
               options: ["全部来源", "本地目录", "文件/归档", "GitHub", "内置示例"],
             },
           ]}
+          selectedFilter={sourceFilter}
           onFilterSelect={setSourceFilter}
           extraActions={
             <GlassButton size="sm" onClick={load} disabled={loading}>

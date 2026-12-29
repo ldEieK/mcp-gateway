@@ -1,0 +1,10 @@
+.git
+.github
+data/
+server/target/
+admin/node_modules/
+admin/.next/
+*.log
+*.db
+*.db-shm
+*.db-wal

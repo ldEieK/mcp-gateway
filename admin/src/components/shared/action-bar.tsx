@@ -1,7 +1,7 @@
 "use client"
 
 import { type ReactNode, useEffect, useState } from "react"
-import { Search, Filter, Plus } from "lucide-react"
+import { Search, Filter, Plus, ChevronDown, Check } from "lucide-react"
 import { GlassCard } from "@/components/glass/glass-card"
 import { GlassInput } from "@/components/glass/glass-input"
 import { GlassButton } from "@/components/glass/glass-button"
@@ -13,6 +13,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { cn } from "@/lib/utils"
 
 export interface FilterGroup {
   label: string
@@ -24,6 +25,7 @@ interface ActionBarProps {
   searchValue: string
   onSearchChange: (value: string) => void
   filterGroups: FilterGroup[]
+  selectedFilter?: string
   onFilterSelect?: (value: string) => void
   extraActions?: ReactNode
   addButtonLabel?: string
@@ -35,24 +37,42 @@ export function ActionBar({
   searchValue,
   onSearchChange,
   filterGroups,
+  selectedFilter,
   onFilterSelect,
   extraActions,
   addButtonLabel,
   onAddClick,
 }: ActionBarProps) {
   const [mounted, setMounted] = useState(false)
+  const defaultOption = filterGroups[0]?.options[0] || "筛选"
+  const [internalSelected, setInternalSelected] = useState<string>(defaultOption)
 
   useEffect(() => {
     setMounted(true)
   }, [])
 
-  const filterBtn = (
+  const activeValue = selectedFilter ?? internalSelected
+
+  const handleSelect = (option: string) => {
+    setInternalSelected(option)
+    onFilterSelect?.(option)
+  }
+
+  const filterTrigger = (
     <button
       type="button"
-      className="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg glass-button text-[var(--text-secondary)] hover:text-white transition-colors flex-shrink-0"
+      className={cn(
+        "h-10 px-3.5 rounded-lg glass-input text-sm text-white",
+        "border border-[rgba(255,255,255,var(--glass-border-opacity))]",
+        "hover:border-[rgba(var(--theme-primary-rgb),0.45)] focus:outline-none focus:ring-1 focus:ring-[rgba(var(--theme-primary-rgb),0.55)]",
+        "inline-flex items-center justify-between gap-2.5 min-w-[132px] max-w-[200px] transition-colors flex-shrink-0"
+      )}
     >
-      <Filter className="w-4 h-4" />
-      <span className="hidden sm:inline">筛选</span>
+      <span className="inline-flex items-center gap-2 min-w-0">
+        <Filter className="w-3.5 h-3.5 text-theme shrink-0" />
+        <span className="truncate">{activeValue || "筛选"}</span>
+      </span>
+      <ChevronDown className="w-4 h-4 opacity-60 shrink-0" />
     </button>
   )
 
@@ -70,35 +90,49 @@ export function ActionBar({
                 onChange={(e) => onSearchChange(e.target.value)}
               />
             </div>
-            {mounted ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>{filterBtn}</DropdownMenuTrigger>
-                <DropdownMenuContent className="glass-dropdown border-[rgba(255,255,255,var(--glass-border-opacity))]">
-                  {filterGroups.map((group, groupIndex) => (
-                    <div key={groupIndex}>
-                      {groupIndex > 0 && (
-                        <DropdownMenuSeparator className="bg-[rgba(255,255,255,var(--ui-opacity-10))]" />
-                      )}
-                      <DropdownMenuLabel className="text-[var(--text-tertiary)]">
-                        {group.label}
-                      </DropdownMenuLabel>
-                      <DropdownMenuSeparator className="bg-[rgba(255,255,255,var(--ui-opacity-10))]" />
-                      {group.options.map((option) => (
-                        <DropdownMenuItem
-                          key={option}
-                          className="text-[var(--text-secondary)] focus:bg-[rgba(255,255,255,var(--ui-opacity-10))] focus:text-white cursor-pointer"
-                          onClick={() => onFilterSelect?.(option)}
-                        >
-                          {option}
-                        </DropdownMenuItem>
-                      ))}
-                    </div>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : (
-              filterBtn
-            )}
+            {filterGroups.length > 0 &&
+              (mounted ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>{filterTrigger}</DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    align="start"
+                    sideOffset={6}
+                    className="glass-dropdown border border-[rgba(255,255,255,0.14)] shadow-2xl rounded-xl p-1 min-w-[180px]"
+                  >
+                    {filterGroups.map((group, groupIndex) => (
+                      <div key={groupIndex}>
+                        {groupIndex > 0 && (
+                          <DropdownMenuSeparator className="my-1 bg-[rgba(255,255,255,0.08)]" />
+                        )}
+                        <DropdownMenuLabel className="px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)] tracking-wide">
+                          {group.label}
+                        </DropdownMenuLabel>
+                        {group.options.map((option) => {
+                          const isSelected = activeValue === option
+                          return (
+                            <DropdownMenuItem
+                              key={option}
+                              className={cn(
+                                "rounded-lg py-2 pl-3 pr-2.5 text-sm cursor-pointer flex items-center justify-between gap-2 transition-colors",
+                                isSelected
+                                  ? "bg-[rgba(var(--theme-primary-rgb),0.16)] text-white font-medium"
+                                  : "text-[var(--text-secondary)]",
+                                "focus:bg-[rgba(var(--theme-primary-rgb),0.18)] focus:text-white"
+                              )}
+                              onClick={() => handleSelect(option)}
+                            >
+                              <span className="truncate">{option}</span>
+                              {isSelected && <Check className="w-3.5 h-3.5 text-theme shrink-0" />}
+                            </DropdownMenuItem>
+                          )
+                        })}
+                      </div>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : (
+                filterTrigger
+              ))}
           </div>
           {(extraActions || (addButtonLabel && onAddClick)) && (
             <div className="flex items-center justify-end gap-2 shrink-0 flex-wrap">

@@ -45,7 +45,7 @@ use crate::{
             list_skill_versions, list_skills, read_skill_file_content, revalidate_skill,
             spawn_github_import_task, GitHubImportRequest,
         },
-        tasks::{cancel_task, get_task, list_tasks},
+        tasks::{archive_completed_tasks, archive_task, cancel_task, get_task, list_tasks},
     },
     state::AppState,
     storage::config_store::{
@@ -145,8 +145,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/tasks", get(api_list_tasks))
         .route("/api/admin/tasks/stream", get(api_tasks_sse))
         .route("/api/admin/tasks/:task_id", get(api_get_task))
+        .route(
+            "/api/admin/tasks/archive-completed",
+            post(api_archive_completed_tasks),
+        )
         .route("/api/admin/tasks/:task_id/cancel", post(api_cancel_task))
         .route("/api/admin/tasks/:task_id/retry", post(api_retry_task))
+        .route("/api/admin/tasks/:task_id/archive", post(api_archive_task))
         // Access Control & Audit
         .route("/api/admin/tokens", get(api_list_tokens).post(api_create_token))
         .route(
@@ -173,7 +178,7 @@ async fn get_dashboard(State(state): State<AppState>) -> AppResult<Json<ApiRespo
     let recent_calls = list_recent_tool_calls(&state, 20)
         .await
         .map_err(AppError::Internal)?;
-    let recent_tasks = list_tasks(&state, None, 12)
+    let recent_tasks = list_tasks(&state, None, Some("active"), 12)
         .await
         .map_err(AppError::Internal)?;
     let gw = load_gateway_settings(&state.storage).await;
@@ -822,6 +827,7 @@ async fn api_cleanup_python_venvs(
 #[derive(Deserialize)]
 struct TasksQuery {
     pub status: Option<String>,
+    pub archived: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -829,10 +835,54 @@ async fn api_list_tasks(
     State(state): State<AppState>,
     Query(q): Query<TasksQuery>,
 ) -> AppResult<Json<ApiResponse<Value>>> {
-    let list = list_tasks(&state, q.status.as_deref(), q.limit.unwrap_or(80))
+    let list = list_tasks(
+        &state,
+        q.status.as_deref(),
+        q.archived.as_deref(),
+        q.limit.unwrap_or(100),
+    )
+    .await
+    .map_err(AppError::Internal)?;
+    Ok(ApiResponse::ok(json!(list)))
+}
+
+#[derive(Deserialize)]
+struct ArchiveTaskBody {
+    #[serde(default = "default_archive_true")]
+    pub archived: bool,
+}
+fn default_archive_true() -> bool {
+    true
+}
+
+async fn api_archive_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Json(body): Json<ArchiveTaskBody>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let existing = get_task(&state, &task_id)
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or_else(|| AppError::NotFound(format!("任务 `{task_id}` 不存在")))?;
+    if body.archived && matches!(existing.status.as_str(), "queued" | "running") {
+        return Err(AppError::BadRequest(
+            "运行中或排队中的任务无法归档，请等待完成或先取消".to_string(),
+        ));
+    }
+    let updated = archive_task(&state, &task_id, body.archived)
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or_else(|| AppError::NotFound(format!("任务 `{task_id}` 不存在")))?;
+    Ok(ApiResponse::ok(json!(updated)))
+}
+
+async fn api_archive_completed_tasks(
+    State(state): State<AppState>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let count = archive_completed_tasks(&state)
         .await
         .map_err(AppError::Internal)?;
-    Ok(ApiResponse::ok(json!(list)))
+    Ok(ApiResponse::ok(json!({ "archived_count": count })))
 }
 
 async fn api_get_task(

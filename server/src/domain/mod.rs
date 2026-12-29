@@ -14,6 +14,8 @@ pub struct McpBackend {
     pub args: Vec<String>,
     pub has_auth_header: bool,
     pub has_env_secrets: bool,
+    #[serde(default)]
+    pub custom_header_keys: Vec<String>,
     pub protocol_version: String,
     pub timeout_ms: i64,
     pub max_retries: i64,
@@ -190,6 +192,8 @@ pub struct BackgroundTask {
     pub started_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

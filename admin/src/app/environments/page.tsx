@@ -198,6 +198,7 @@ export default function EnvironmentsPage() {
               options: ["全部技能", "含 Python 脚本", "缺失/冲突依赖"],
             },
           ]}
+          selectedFilter={statusFilter}
           onFilterSelect={setStatusFilter}
           extraActions={
             <div className="flex items-center gap-2">

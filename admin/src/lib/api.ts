@@ -15,6 +15,7 @@ export interface McpBackend {
   args: string[]
   has_auth_header: boolean
   has_env_secrets: boolean
+  custom_header_keys?: string[]
   protocol_version: string
   timeout_ms: number
   max_retries: number
@@ -41,6 +42,8 @@ export interface UpsertBackendInput {
   args: string[]
   auth_header?: string
   clear_auth?: boolean
+  custom_headers?: Record<string, string>
+  clear_custom_headers?: boolean
   env_vars?: Record<string, string>
   clear_env?: boolean
   protocol_version: string
@@ -242,6 +245,7 @@ export interface BackgroundTask {
   started_at: string
   updated_at: string
   finished_at?: string | null
+  archived: boolean
 }
 
 export interface ApiTokenView {
@@ -631,6 +635,15 @@ export const adminApi = {
     }),
   retryTask: (taskId: string) =>
     request<BackgroundTask>(`/api/admin/tasks/${encodeURIComponent(taskId)}/retry`, {
+      method: "POST",
+    }),
+  archiveTask: (taskId: string, archived = true) =>
+    request<BackgroundTask>(`/api/admin/tasks/${encodeURIComponent(taskId)}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ archived }),
+    }),
+  archiveCompletedTasks: () =>
+    request<{ archived_count: number }>("/api/admin/tasks/archive-completed", {
       method: "POST",
     }),
 

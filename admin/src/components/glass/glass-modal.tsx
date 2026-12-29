@@ -12,7 +12,7 @@ interface GlassModalProps extends HTMLAttributes<HTMLDivElement> {
   /** 固定在标题栏下方的副头部（如多步骤/多标签切换条），切换标签或滚动正文时位置始终锁定 */
   subHeader?: ReactNode
   footer?: ReactNode
-  size?: "sm" | "md" | "lg" | "xl" | "2xl" | "3xl" | "4xl"
+  size?: "sm" | "md" | "lg" | "xl" | "2xl" | "3xl" | "4xl" | "5xl" | "6xl"
   /** 固定高度档位，避免切换标签页或动态显隐表单项时弹窗上下跳动 */
   height?: "auto" | "md" | "lg" | "xl"
   /** 是否允许点击遮罩空白处关闭弹窗。表单/编辑弹窗默认 false，防止误点丢失输入。 */
@@ -29,6 +29,8 @@ const SIZE_CLASSES: Record<NonNullable<GlassModalProps["size"]>, string> = {
   "2xl": "max-w-2xl",
   "3xl": "max-w-3xl",
   "4xl": "max-w-4xl",
+  "5xl": "max-w-5xl",
+  "6xl": "max-w-6xl",
 }
 
 const HEIGHT_CLASSES: Record<NonNullable<GlassModalProps["height"]>, string> = {

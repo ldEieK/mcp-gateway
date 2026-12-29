@@ -239,18 +239,29 @@ pub async fn cancel_task(state: &AppState, task_id: &str) -> Result<Option<Backg
 pub async fn list_tasks(
     state: &AppState,
     status_filter: Option<&str>,
+    archived_filter: Option<&str>,
     limit: i64,
 ) -> Result<Vec<BackgroundTask>> {
+    let arch_clause = match archived_filter.unwrap_or("all") {
+        "active" | "false" | "0" => "archived = 0",
+        "archived" | "true" | "1" => "archived = 1",
+        _ => "1 = 1",
+    };
+
     let rows = if let Some(st) = status_filter.filter(|s| !s.is_empty() && *s != "all") {
-        sqlx::query(
-            "SELECT * FROM background_tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
-        )
-        .bind(st)
-        .bind(limit.clamp(1, 200))
-        .fetch_all(&state.storage.pool)
-        .await?
+        let sql = format!(
+            "SELECT * FROM background_tasks WHERE {arch_clause} AND status = ? ORDER BY updated_at DESC LIMIT ?"
+        );
+        sqlx::query(&sql)
+            .bind(st)
+            .bind(limit.clamp(1, 200))
+            .fetch_all(&state.storage.pool)
+            .await?
     } else {
-        sqlx::query("SELECT * FROM background_tasks ORDER BY updated_at DESC LIMIT ?")
+        let sql = format!(
+            "SELECT * FROM background_tasks WHERE {arch_clause} ORDER BY updated_at DESC LIMIT ?"
+        );
+        sqlx::query(&sql)
             .bind(limit.clamp(1, 200))
             .fetch_all(&state.storage.pool)
             .await?
@@ -261,6 +272,40 @@ pub async fn list_tasks(
         out.push(map_task_row(&r)?);
     }
     Ok(out)
+}
+
+pub async fn archive_task(
+    state: &AppState,
+    task_id: &str,
+    archived: bool,
+) -> Result<Option<BackgroundTask>> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE background_tasks SET archived = ?, updated_at = ? WHERE id = ?")
+        .bind(i64::from(archived))
+        .bind(&now)
+        .bind(task_id)
+        .execute(&state.storage.pool)
+        .await?;
+
+    notify_task_change(state, task_id);
+    get_task(state, task_id).await
+}
+
+pub async fn archive_completed_tasks(state: &AppState) -> Result<u64> {
+    let now = Utc::now().to_rfc3339();
+    let res = sqlx::query(
+        "UPDATE background_tasks
+         SET archived = 1, updated_at = ?
+         WHERE archived = 0 AND status IN ('succeeded', 'failed', 'cancelled', 'unknown')",
+    )
+    .bind(&now)
+    .execute(&state.storage.pool)
+    .await?;
+
+    if res.rows_affected() > 0 {
+        notify_task_change(state, "bulk_archive");
+    }
+    Ok(res.rows_affected())
 }
 
 pub async fn get_task(state: &AppState, task_id: &str) -> Result<Option<BackgroundTask>> {
@@ -297,6 +342,7 @@ fn map_task_row(r: &sqlx::sqlite::SqliteRow) -> Result<BackgroundTask> {
         started_at: r.try_get("started_at")?,
         updated_at: r.try_get("updated_at")?,
         finished_at: r.try_get("finished_at")?,
+        archived: r.try_get::<i64, _>("archived").unwrap_or(0) != 0,
     })
 }
 

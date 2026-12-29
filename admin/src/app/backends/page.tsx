@@ -25,7 +25,44 @@ import {
   CheckCircle2,
   AlertTriangle,
   ArrowRightLeft,
+  Plus,
+  X,
+  Eye,
+  EyeOff,
+  KeyRound,
 } from "lucide-react"
+
+interface HeaderRow {
+  id: string
+  key: string
+  value: string
+  secret: boolean
+  revealed?: boolean
+}
+
+const AUTH_HEADER_PRESETS = [
+  { id: "bearer", label: "Bearer Token", key: "Authorization", value: "Bearer ", secret: true },
+  { id: "api-key", label: "X-API-Key", key: "X-API-Key", value: "", secret: true },
+  { id: "basic", label: "Basic Auth", key: "Authorization", value: "Basic ", secret: true },
+  { id: "custom", label: "自定义请求头", key: "", value: "", secret: false },
+] as const
+
+function createDefaultBearerRows(): HeaderRow[] {
+  return [
+    {
+      id: `hdr_${Date.now()}_0`,
+      key: "Authorization",
+      value: "Bearer ",
+      secret: true,
+      revealed: true,
+    },
+  ]
+}
+
+function isEmptyPresetValue(val: string): boolean {
+  const t = val.trim()
+  return t === "" || t === "Bearer" || t === "Basic"
+}
 
 const EMPTY_FORM: UpsertBackendInput = {
   backend_id: "",
@@ -38,6 +75,8 @@ const EMPTY_FORM: UpsertBackendInput = {
   args: [],
   auth_header: "",
   clear_auth: false,
+  custom_headers: {},
+  clear_custom_headers: false,
   env_vars: {},
   clear_env: false,
   protocol_version: "2026-07-28",
@@ -57,6 +96,7 @@ export default function BackendsPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState<McpBackend | null>(null)
   const [form, setForm] = useState<UpsertBackendInput>(EMPTY_FORM)
+  const [headerRows, setHeaderRows] = useState<HeaderRow[]>(createDefaultBearerRows)
   const [argsText, setArgsText] = useState("")
   const [envText, setEnvText] = useState("")
   const [saving, setSaving] = useState(false)
@@ -87,6 +127,7 @@ export default function BackendsPage() {
   const openCreate = () => {
     setEditing(null)
     setForm({ ...EMPTY_FORM })
+    setHeaderRows(createDefaultBearerRows())
     setArgsText("")
     setEnvText("")
     setModalOpen(true)
@@ -99,12 +140,14 @@ export default function BackendsPage() {
       display_name: b.display_name,
       description: b.description,
       tags: b.tags,
-      transport_type: (b.transport_type === "stdio" ? "stdio" : "http"),
+      transport_type: b.transport_type === "stdio" ? "stdio" : "http",
       endpoint_url: b.endpoint_url,
       command: b.command,
       args: b.args,
       auth_header: "",
       clear_auth: false,
+      custom_headers: {},
+      clear_custom_headers: false,
       env_vars: {},
       clear_env: false,
       protocol_version: b.protocol_version,
@@ -113,9 +156,47 @@ export default function BackendsPage() {
       concurrency_limit: b.concurrency_limit,
       enabled: b.enabled,
     })
+    // 编辑模式下默认预置 Bearer 模板，留空则保持服务端已加密的请求头不变
+    const existingKeys = b.custom_header_keys || []
+    if (existingKeys.length > 0) {
+      setHeaderRows(
+        existingKeys.map((k, idx) => ({
+          id: `hdr_edit_${idx}_${Date.now()}`,
+          key: k,
+          value: k.toLowerCase() === "authorization" ? "Bearer " : "",
+          secret: true,
+          revealed: true,
+        }))
+      )
+    } else {
+      setHeaderRows(createDefaultBearerRows())
+    }
     setArgsText(b.args.join(" "))
     setEnvText("")
     setModalOpen(true)
+  }
+
+  const addHeaderPreset = (presetId: (typeof AUTH_HEADER_PRESETS)[number]["id"]) => {
+    const preset = AUTH_HEADER_PRESETS.find((p) => p.id === presetId)
+    if (!preset) return
+    setHeaderRows((prev) => [
+      ...prev,
+      {
+        id: `hdr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        key: preset.key,
+        value: preset.value,
+        secret: preset.secret,
+        revealed: true,
+      },
+    ])
+  }
+
+  const updateHeaderRow = (id: string, patch: Partial<HeaderRow>) => {
+    setHeaderRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+  }
+
+  const removeHeaderRow = (id: string) => {
+    setHeaderRows((prev) => prev.filter((r) => r.id !== id))
   }
 
   const handleSave = async () => {
@@ -133,8 +214,26 @@ export default function BackendsPage() {
           }
         })
 
+      const customHeaders: Record<string, string> = {}
+      let authHeaderValue = ""
+      if (form.transport_type === "http" && !form.clear_custom_headers) {
+        for (const row of headerRows) {
+          const k = row.key.trim()
+          if (!k || isEmptyPresetValue(row.value)) continue
+          const v = row.value.trim()
+          customHeaders[k] = v
+          if (k.toLowerCase() === "authorization") {
+            authHeaderValue = v
+          }
+        }
+      }
+
       const payload: UpsertBackendInput = {
         ...form,
+        auth_header: authHeaderValue,
+        clear_auth: Boolean(form.clear_custom_headers),
+        custom_headers: customHeaders,
+        clear_custom_headers: Boolean(form.clear_custom_headers),
         args: argsText
           .split(/\s+/)
           .map((s) => s.trim())
@@ -249,6 +348,29 @@ export default function BackendsPage() {
     return matchQ && matchH
   })
 
+  // Build live masked header preview for the right-hand JSON panel
+  const previewHeaders: Record<string, string> = {}
+  if (form.transport_type === "http") {
+    for (const row of headerRows) {
+      const k = row.key.trim()
+      if (!k) continue
+      if (isEmptyPresetValue(row.value)) {
+        if (editing?.custom_header_keys?.some((ek) => ek.toLowerCase() === k.toLowerCase())) {
+          previewHeaders[k] = "<已加密保留>"
+        }
+      } else {
+        const trimmed = row.value.trim()
+        if (trimmed.startsWith("Bearer ")) {
+          previewHeaders[k] = "Bearer ••••••••"
+        } else if (trimmed.startsWith("Basic ")) {
+          previewHeaders[k] = "Basic ••••••••"
+        } else {
+          previewHeaders[k] = "••••••••"
+        }
+      }
+    }
+  }
+
   return (
     <div className="pb-8">
       <div className="px-4 sm:px-6 mt-6">
@@ -283,6 +405,7 @@ export default function BackendsPage() {
           searchValue={search}
           onSearchChange={setSearch}
           filterGroups={[{ label: "健康状态", options: ["全部", "健康", "异常/离线"] }]}
+          selectedFilter={filterHealth}
           onFilterSelect={setFilterHealth}
           extraActions={
             <GlassButton size="sm" onClick={load} disabled={loading}>
@@ -332,6 +455,11 @@ export default function BackendsPage() {
                     </p>
                     <p className="text-[11px] text-[var(--text-muted)]">
                       MCP {b.protocol_version} · 超时 {b.timeout_ms}ms · 并发上限 {b.concurrency_limit}
+                      {b.custom_header_keys && b.custom_header_keys.length > 0
+                        ? ` · ${b.custom_header_keys.length} 个鉴权头`
+                        : b.has_auth_header
+                          ? " · 已绑鉴权头"
+                          : ""}
                     </p>
                   </div>
                 ),
@@ -430,14 +558,14 @@ export default function BackendsPage() {
         </PageLayout>
       </div>
 
-      {/* 新增 / 编辑后端弹窗：禁止点击外部遮罩或按 Esc 误关弹窗导致已填多参数丢失 */}
+      {/* 新增 / 编辑后端弹窗：加宽 6xl 左右结构，右侧 JSON 自动换行无底部横向滚动条 */}
       <GlassModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? `编辑 MCP 后端 · ${editing.backend_id}` : "新增下游 MCP 后端"}
         subtitle="网关将自动按 `{backend_id}__{original_tool_name}` 生成稳定工具名，避免多后端工具重名冲突"
-        size="4xl"
-        height="lg"
+        size="6xl"
+        height="xl"
         footer={
           <div className="flex justify-end gap-2.5">
             <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
@@ -449,7 +577,7 @@ export default function BackendsPage() {
           </div>
         }
       >
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-7 space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
@@ -520,20 +648,127 @@ export default function BackendsPage() {
                     onChange={(e) => setForm({ ...form, endpoint_url: e.target.value })}
                   />
                 </div>
-                <div>
-                  <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
-                    认证凭证 Authorization（AES-256-GCM 加密存储，留空保持原值）
-                  </label>
-                  <GlassInput
-                    type="password"
-                    placeholder={
-                      editing?.has_auth_header
-                        ? "已加密绑定密钥，输入新值可轮换覆盖"
-                        : "可选，如 Bearer sk-xxx"
-                    }
-                    value={form.auth_header || ""}
-                    onChange={(e) => setForm({ ...form, auth_header: e.target.value })}
-                  />
+
+                {/* HTTP 鉴权与自定义请求头 */}
+                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-theme shrink-0" />
+                      <span className="text-xs font-medium text-white">
+                        HTTP 请求头与鉴权预设
+                      </span>
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        （AES-256-GCM 加密存储）
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {AUTH_HEADER_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => addHeaderPreset(preset.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-white/[0.06] hover:bg-[rgba(var(--theme-primary-rgb),0.2)] text-[var(--text-secondary)] hover:text-white border border-white/[0.08] transition-colors"
+                        >
+                          <Plus className="w-3 h-3" />
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {editing &&
+                    ((editing.custom_header_keys && editing.custom_header_keys.length > 0) ||
+                      editing.has_auth_header) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-200">
+                        <span>
+                          当前已加密绑定：
+                          <code className="font-mono ml-1">
+                            {(editing.custom_header_keys && editing.custom_header_keys.length > 0
+                              ? editing.custom_header_keys
+                              : ["Authorization"]
+                            ).join(", ")}
+                          </code>
+                          （未填写新密钥时自动保留原值）
+                        </span>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer text-amber-200 shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(form.clear_custom_headers)}
+                            onChange={(e) =>
+                              setForm({ ...form, clear_custom_headers: e.target.checked })
+                            }
+                            className="rounded border-white/20"
+                          />
+                          清空已有请求头
+                        </label>
+                      </div>
+                    )}
+
+                  {!form.clear_custom_headers && (
+                    <div className="space-y-2">
+                      {headerRows.length === 0 ? (
+                        <p className="text-xs text-[var(--text-muted)] py-2 text-center">
+                          未配置自定义请求头，可点击上方预设按钮添加 Bearer / X-API-Key 等鉴权头
+                        </p>
+                      ) : (
+                        headerRows.map((row) => (
+                          <div
+                            key={row.id}
+                            className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
+                          >
+                            <div className="sm:col-span-4">
+                              <GlassInput
+                                placeholder="Header 名称，如 Authorization"
+                                value={row.key}
+                                onChange={(e) => updateHeaderRow(row.id, { key: e.target.value })}
+                                className="font-mono text-xs h-9"
+                              />
+                            </div>
+                            <div className="sm:col-span-7 relative">
+                              <GlassInput
+                                type={row.secret && !row.revealed ? "password" : "text"}
+                                placeholder={
+                                  row.key.toLowerCase() === "authorization"
+                                    ? "Bearer <在此输入密钥>"
+                                    : "输入请求头值或 API Key"
+                                }
+                                value={row.value}
+                                onChange={(e) => updateHeaderRow(row.id, { value: e.target.value })}
+                                className="font-mono text-xs h-9 pr-9"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateHeaderRow(row.id, { revealed: !row.revealed })
+                                }
+                                title={row.revealed ? "隐藏密钥" : "显示明文"}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-[var(--text-muted)] hover:text-white transition-colors"
+                              >
+                                {row.secret && !row.revealed ? (
+                                  <Eye className="w-3.5 h-3.5" />
+                                ) : (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <div className="sm:col-span-1 flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => removeHeaderRow(row.id)}
+                                title="移除此请求头"
+                                className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-300 hover:bg-red-500/15 transition-colors"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        提示：默认已预填 <code className="font-mono text-white/80">Bearer </code>（含尾部空格），直接在其后粘贴密钥即可；若不需要鉴权可留空或点击右侧 × 移除。
+                      </p>
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
@@ -603,17 +838,26 @@ export default function BackendsPage() {
             </div>
           </div>
 
-          <div className="lg:col-span-5 space-y-3">
+          <div className="lg:col-span-5 space-y-3 min-w-0">
             <p className="text-xs font-medium text-[var(--text-secondary)]">
               实时工具命名空间与路由映射预览
             </p>
             <CodeViewer
               language="json"
               filename="namespace-preview.json"
-              maxHeight="360px"
+              maxHeight="480px"
+              defaultWrap
               code={JSON.stringify(
                 {
                   backend_id: form.backend_id || "example",
+                  transport: form.transport_type,
+                  endpoint:
+                    form.transport_type === "http"
+                      ? form.endpoint_url || "http://127.0.0.1:3001/mcp"
+                      : `${form.command || "npx"} ${argsText}`.trim(),
+                  ...(form.transport_type === "http"
+                    ? { request_headers: previewHeaders }
+                    : {}),
                   namespace_rule: `${form.backend_id || "example"}__{original_tool_name}`,
                   example_mapping: {
                     downstream_tool: "search_repositories",
@@ -659,6 +903,7 @@ export default function BackendsPage() {
               language="json"
               filename="affected_tools.json"
               maxHeight="200px"
+              defaultWrap
               code={JSON.stringify(impactPreview.affected_gateway_tools, null, 2)}
             />
           )}
@@ -702,6 +947,7 @@ export default function BackendsPage() {
               language="json"
               filename="rename_mapping_preview.json"
               maxHeight="220px"
+              defaultWrap
               code={JSON.stringify(impactPreview.renamed_preview, null, 2)}
             />
           )}

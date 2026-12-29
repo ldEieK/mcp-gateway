@@ -114,7 +114,10 @@ export function AuthGate({ children }: { children: ReactNode }) {
                   autoFocus
                   placeholder="请输入管理员密码"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value)
+                    if (err) setErr(null)
+                  }}
                   className="pl-10 pr-10"
                 />
                 <button
@@ -128,12 +131,18 @@ export function AuthGate({ children }: { children: ReactNode }) {
               </div>
             </div>
 
-            {err && (
-              <div className="flex items-start gap-2 rounded-xl border border-red-500/35 bg-red-500/12 px-3.5 py-2.5 text-xs text-red-200">
-                <AlertTriangle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
-                <span className="leading-relaxed">{err}</span>
+            <div className="min-h-[44px] flex items-center" aria-live="polite">
+              <div
+                className={`w-full flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs transition-opacity duration-150 ${
+                  err
+                    ? "border-red-500/35 bg-red-500/12 text-red-200 opacity-100"
+                    : "border-transparent bg-transparent text-transparent opacity-0 pointer-events-none select-none"
+                }`}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />
+                <span className="leading-snug line-clamp-2">{err || "\u00A0"}</span>
               </div>
-            )}
+            </div>
 
             <GlassButton
               type="submit"
