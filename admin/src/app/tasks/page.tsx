@@ -1,0 +1,317 @@
+"use client"
+
+import { useEffect, useState } from "react"
+import { PageLayout, DataTable } from "@/components/shared"
+import {
+  CodeViewer,
+  GlassButton,
+  GlassDrawer,
+  GlassToast,
+} from "@/components/glass"
+import { adminApi, BackgroundTask, getSavedAdminToken } from "@/lib/api"
+import {
+  Activity,
+  CheckCircle2,
+  XCircle,
+  Loader2,
+  RotateCcw,
+  Ban,
+  Eye,
+} from "lucide-react"
+
+export default function TasksPage() {
+  const [tasks, setTasks] = useState<BackgroundTask[]>([])
+  const [search, setSearch] = useState("")
+  const [statusFilter, setStatusFilter] = useState("全部状态")
+  const [selectedTask, setSelectedTask] = useState<BackgroundTask | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const load = async () => {
+    try {
+      const list = await adminApi.listTasks()
+      setTasks(list)
+      if (selectedTask) {
+        const fresh = list.find((t) => t.id === selectedTask.id)
+        if (fresh) setSelectedTask(fresh)
+      }
+    } catch (e) {
+      setNotice(`读取任务列表失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  useEffect(() => {
+    load()
+    const timer = setInterval(load, 3000)
+    let es: EventSource | null = null
+    try {
+      const tok = getSavedAdminToken()
+      const qs = tok ? `?token=${encodeURIComponent(tok)}` : ""
+      es = new EventSource(`/api/admin/tasks/stream${qs}`)
+      es.addEventListener("task_update", () => load())
+    } catch {
+      // fallback polling active
+    }
+    return () => {
+      clearInterval(timer)
+      es?.close()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const filtered = tasks.filter((t) => {
+    const q = search.trim().toLowerCase()
+    const matchQ =
+      !q ||
+      t.id.toLowerCase().includes(q) ||
+      t.target_name.toLowerCase().includes(q) ||
+      t.task_type.toLowerCase().includes(q)
+    const matchS =
+      statusFilter === "全部状态" ||
+      (statusFilter === "执行中" && (t.status === "running" || t.status === "queued")) ||
+      (statusFilter === "已完成" && t.status === "succeeded") ||
+      (statusFilter === "失败/中断" &&
+        (t.status === "failed" || t.status === "cancelled" || t.status === "unknown"))
+    return matchQ && matchS
+  })
+
+  return (
+    <div className="pb-8">
+      <div className="px-4 sm:px-6 mt-6">
+        <PageLayout
+          stats={[
+            {
+              title: "历史与活跃任务",
+              value: tasks.length,
+              subtitle: "SQLite 持久化状态",
+              icon: Activity,
+            },
+            {
+              title: "排队 / 运行中",
+              value: tasks.filter((t) => t.status === "queued" || t.status === "running").length,
+              subtitle: "刷新或离开页面不丢失",
+              icon: Loader2,
+            },
+            {
+              title: "成功完成",
+              value: tasks.filter((t) => t.status === "succeeded").length,
+              subtitle: "含安装后二次校验",
+              icon: CheckCircle2,
+            },
+            {
+              title: "失败 / 取消 / 未知",
+              value: tasks.filter(
+                (t) => t.status === "failed" || t.status === "cancelled" || t.status === "unknown"
+              ).length,
+              subtitle: "保留完整错误日志与重试",
+              icon: XCircle,
+            },
+          ]}
+          searchPlaceholder="搜索任务 ID、关联技能/后端或任务类型..."
+          searchValue={search}
+          onSearchChange={setSearch}
+          filterGroups={[
+            {
+              label: "任务状态",
+              options: ["全部状态", "执行中", "已完成", "失败/中断"],
+            },
+          ]}
+          onFilterSelect={setStatusFilter}
+        >
+          <DataTable
+            emptyText="暂无持续性后台任务记录"
+            data={filtered}
+            onRowClick={setSelectedTask}
+            columns={[
+              {
+                key: "target",
+                header: "关联对象 / 任务类型",
+                className: "w-[28%]",
+                render: (t) => (
+                  <div className="space-y-0.5 min-w-0">
+                    <span className="font-medium text-white block truncate">
+                      {t.target_name || t.target_id}
+                    </span>
+                    <span className="text-[11px] font-mono text-[var(--text-muted)] block truncate">
+                      {t.task_type} · {t.id}
+                    </span>
+                  </div>
+                ),
+              },
+              {
+                key: "stage",
+                header: "当前阶段与说明",
+                className: "w-[34%]",
+                render: (t) => (
+                  <div className="space-y-1">
+                    <p className="text-xs text-[var(--text-secondary)] truncate">
+                      {t.stage_message}
+                    </p>
+                    {typeof t.progress_percent === "number" ? (
+                      <div className="w-44 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full bg-theme-gradient"
+                          style={{ width: `${Math.min(100, Math.max(0, t.progress_percent))}%` }}
+                        />
+                      </div>
+                    ) : (
+                      <p className="text-[11px] font-mono text-[var(--text-muted)] truncate">
+                        阶段: {t.stage} {t.current_item ? `· ${t.current_item}` : ""}
+                      </p>
+                    )}
+                  </div>
+                ),
+              },
+              {
+                key: "status",
+                header: "状态",
+                className: "w-[14%]",
+                render: (t) => (
+                  <span
+                    className={`inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-medium ${
+                      t.status === "succeeded"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : t.status === "running" || t.status === "queued"
+                          ? "bg-sky-500/20 text-sky-300"
+                          : t.status === "failed"
+                            ? "bg-red-500/20 text-red-300"
+                            : "bg-amber-500/20 text-amber-300"
+                    }`}
+                  >
+                    {t.status}
+                  </span>
+                ),
+              },
+              {
+                key: "time",
+                header: "更新时间",
+                className: "w-[12%]",
+                render: (t) => (
+                  <span className="text-xs font-mono text-[var(--text-muted)]">
+                    {t.updated_at.slice(11, 19)}
+                  </span>
+                ),
+              },
+              {
+                key: "actions",
+                header: "操作",
+                className: "w-[12%] text-right",
+                render: (t) => (
+                  <div className="inline-flex items-center justify-end gap-1">
+                    {(t.status === "running" || t.status === "queued") && t.cancellable && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await adminApi.cancelTask(t.id)
+                          setNotice(`已请求取消任务 ${t.id}`)
+                          load()
+                        }}
+                        title="取消任务"
+                        className="p-1.5 rounded-lg hover:bg-red-500/20 text-red-400"
+                      >
+                        <Ban className="w-4 h-4" />
+                      </button>
+                    )}
+                    {(t.status === "failed" ||
+                      t.status === "cancelled" ||
+                      t.status === "unknown") &&
+                      t.retryable && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const nt = await adminApi.retryTask(t.id)
+                            setNotice(`已创建重试任务 ${nt.id}`)
+                            setSelectedTask(nt)
+                            load()
+                          }}
+                          title="重试任务"
+                          className="p-1.5 rounded-lg hover:bg-emerald-500/20 text-emerald-300"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTask(t)}
+                      title="查看完整实时日志"
+                      className="p-1.5 rounded-lg hover:bg-white/10 text-white/80"
+                    >
+                      <Eye className="w-4 h-4" />
+                    </button>
+                  </div>
+                ),
+              },
+            ]}
+          />
+        </PageLayout>
+      </div>
+
+      <GlassDrawer
+        isOpen={Boolean(selectedTask)}
+        onClose={() => setSelectedTask(null)}
+        size="xl"
+        title={selectedTask?.target_name || "任务执行详情"}
+        subtitle={
+          selectedTask
+            ? `${selectedTask.id} · 状态: ${selectedTask.status} · 阶段: ${selectedTask.stage}`
+            : ""
+        }
+        footer={
+          selectedTask && (
+            <div className="flex items-center justify-end gap-2">
+              {(selectedTask.status === "running" || selectedTask.status === "queued") &&
+                selectedTask.cancellable && (
+                  <GlassButton
+                    size="sm"
+                    variant="danger"
+                    onClick={async () => {
+                      await adminApi.cancelTask(selectedTask.id)
+                      load()
+                    }}
+                  >
+                    取消任务
+                  </GlassButton>
+                )}
+              {(selectedTask.status === "failed" ||
+                selectedTask.status === "cancelled" ||
+                selectedTask.status === "unknown") &&
+                selectedTask.retryable && (
+                  <GlassButton
+                    size="sm"
+                    variant="primary"
+                    onClick={async () => {
+                      const nt = await adminApi.retryTask(selectedTask.id)
+                      setSelectedTask(nt)
+                      load()
+                    }}
+                  >
+                    立即重试
+                  </GlassButton>
+                )}
+              <GlassButton size="sm" variant="ghost" onClick={() => setSelectedTask(null)}>
+                关闭
+              </GlassButton>
+            </div>
+          )
+        }
+      >
+        {selectedTask && (
+          <div className="space-y-4">
+            {selectedTask.error_detail && (
+              <div className="p-3.5 rounded-xl bg-red-500/15 border border-red-500/35 text-xs text-red-200 whitespace-pre-wrap font-mono">
+                {selectedTask.error_detail}
+              </div>
+            )}
+            <CodeViewer
+              code={selectedTask.logs_text || "暂无输出日志"}
+              language="text"
+              filename={`${selectedTask.id}.log`}
+              maxHeight="460px"
+            />
+          </div>
+        )}
+      </GlassDrawer>
+
+      <GlassToast message={notice} onClose={() => setNotice(null)} />
+    </div>
+  )
+}

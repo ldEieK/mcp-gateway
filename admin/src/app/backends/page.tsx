@@ -1,0 +1,707 @@
+"use client"
+
+import { useEffect, useState } from "react"
+import { PageLayout, DataTable } from "@/components/shared"
+import {
+  CodeViewer,
+  GlassButton,
+  GlassInput,
+  GlassModal,
+  GlassSelect,
+  GlassSwitch,
+  GlassToast,
+} from "@/components/glass"
+import {
+  adminApi,
+  BackendImpactPreview,
+  McpBackend,
+  UpsertBackendInput,
+} from "@/lib/api"
+import {
+  Server,
+  RefreshCw,
+  Edit,
+  Trash2,
+  CheckCircle2,
+  AlertTriangle,
+  ArrowRightLeft,
+} from "lucide-react"
+
+const EMPTY_FORM: UpsertBackendInput = {
+  backend_id: "",
+  display_name: "",
+  description: "",
+  tags: [],
+  transport_type: "http",
+  endpoint_url: "http://127.0.0.1:3001/mcp",
+  command: "",
+  args: [],
+  auth_header: "",
+  clear_auth: false,
+  env_vars: {},
+  clear_env: false,
+  protocol_version: "2026-07-28",
+  timeout_ms: 30000,
+  max_retries: 1,
+  concurrency_limit: 16,
+  enabled: true,
+}
+
+export default function BackendsPage() {
+  const [backends, setBackends] = useState<McpBackend[]>([])
+  const [search, setSearch] = useState("")
+  const [filterHealth, setFilterHealth] = useState("全部")
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const [modalOpen, setModalOpen] = useState(false)
+  const [editing, setEditing] = useState<McpBackend | null>(null)
+  const [form, setForm] = useState<UpsertBackendInput>(EMPTY_FORM)
+  const [argsText, setArgsText] = useState("")
+  const [envText, setEnvText] = useState("")
+  const [saving, setSaving] = useState(false)
+
+  // Delete & ID migration impact preview modals (Planning §4.2 & §4.3)
+  const [deleteTarget, setDeleteTarget] = useState<McpBackend | null>(null)
+  const [impactPreview, setImpactPreview] = useState<BackendImpactPreview | null>(null)
+  const [migrateTarget, setMigrateTarget] = useState<McpBackend | null>(null)
+  const [newBackendId, setNewBackendId] = useState("")
+  const [keepAlias, setKeepAlias] = useState(true)
+
+  const load = async () => {
+    try {
+      const list = await adminApi.listBackends()
+      setBackends(list)
+    } catch (e) {
+      setNotice(`加载后端列表失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  useEffect(() => {
+    load()
+  }, [])
+
+  const openCreate = () => {
+    setEditing(null)
+    setForm({ ...EMPTY_FORM })
+    setArgsText("")
+    setEnvText("")
+    setModalOpen(true)
+  }
+
+  const openEdit = (b: McpBackend) => {
+    setEditing(b)
+    setForm({
+      backend_id: b.backend_id,
+      display_name: b.display_name,
+      description: b.description,
+      tags: b.tags,
+      transport_type: (b.transport_type === "stdio" ? "stdio" : "http"),
+      endpoint_url: b.endpoint_url,
+      command: b.command,
+      args: b.args,
+      auth_header: "",
+      clear_auth: false,
+      env_vars: {},
+      clear_env: false,
+      protocol_version: b.protocol_version,
+      timeout_ms: b.timeout_ms,
+      max_retries: b.max_retries,
+      concurrency_limit: b.concurrency_limit,
+      enabled: b.enabled,
+    })
+    setArgsText(b.args.join(" "))
+    setEnvText("")
+    setModalOpen(true)
+  }
+
+  const handleSave = async () => {
+    setSaving(true)
+    try {
+      const parsedEnv: Record<string, string> = {}
+      envText
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .forEach((line) => {
+          const idx = line.indexOf("=")
+          if (idx > 0) {
+            parsedEnv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+          }
+        })
+
+      const payload: UpsertBackendInput = {
+        ...form,
+        args: argsText
+          .split(/\s+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        env_vars: parsedEnv,
+      }
+
+      if (editing) {
+        await adminApi.updateBackend(editing.backend_id, payload)
+        setNotice(`已更新后端「${payload.display_name}」`)
+      } else {
+        await adminApi.createBackend(payload)
+        setNotice(`已注册后端「${payload.backend_id}」，可点击同步按钮发现远端工具`)
+      }
+      setModalOpen(false)
+      load()
+    } catch (e) {
+      setNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleSync = async (b: McpBackend) => {
+    try {
+      const task = await adminApi.syncBackendTools(b.backend_id)
+      setNotice(`已创建连接测试与工具发现任务 (${task.id})`)
+      window.dispatchEvent(new CustomEvent("mcp-gateway:open-tasks"))
+      setTimeout(load, 1800)
+    } catch (e) {
+      setNotice(`触发同步失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const openDeletePreview = async (b: McpBackend) => {
+    setDeleteTarget(b)
+    setImpactPreview(null)
+    try {
+      const p = await adminApi.previewBackendImpact(b.backend_id)
+      setImpactPreview(p)
+    } catch (e) {
+      setNotice(`加载影响预览失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return
+    setSaving(true)
+    try {
+      await adminApi.deleteBackend(deleteTarget.backend_id)
+      setNotice(`已删除后端「${deleteTarget.backend_id}」及其聚合工具`)
+      setDeleteTarget(null)
+      load()
+    } catch (e) {
+      setNotice(`删除失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const openMigratePreview = async (b: McpBackend) => {
+    setMigrateTarget(b)
+    setNewBackendId(`${b.backend_id}-v2`)
+    setKeepAlias(true)
+    try {
+      const p = await adminApi.previewBackendImpact(b.backend_id, `${b.backend_id}-v2`)
+      setImpactPreview(p)
+    } catch {
+      setImpactPreview(null)
+    }
+  }
+
+  const refreshMigratePreview = async (nextId: string) => {
+    setNewBackendId(nextId)
+    if (!migrateTarget || !nextId.trim()) return
+    try {
+      const p = await adminApi.previewBackendImpact(migrateTarget.backend_id, nextId.trim())
+      setImpactPreview(p)
+    } catch {
+      // ignore validation error while typing
+    }
+  }
+
+  const confirmMigrateId = async () => {
+    if (!migrateTarget) return
+    setSaving(true)
+    try {
+      await adminApi.migrateBackendId(migrateTarget.backend_id, newBackendId.trim(), keepAlias)
+      setNotice(
+        `后端 ID 已迁移为 \`${newBackendId.trim()}\`${keepAlias ? "（已保留旧前缀兼容路由别名）" : ""}`
+      )
+      setMigrateTarget(null)
+      load()
+    } catch (e) {
+      setNotice(`ID 迁移失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const filtered = backends.filter((b) => {
+    const q = search.trim().toLowerCase()
+    const matchQ =
+      !q ||
+      b.backend_id.toLowerCase().includes(q) ||
+      b.display_name.toLowerCase().includes(q) ||
+      b.endpoint_url.toLowerCase().includes(q)
+    const matchH =
+      filterHealth === "全部" ||
+      (filterHealth === "健康" && b.health_status === "healthy") ||
+      (filterHealth === "异常/离线" && b.health_status !== "healthy")
+    return matchQ && matchH
+  })
+
+  return (
+    <div className="pb-8">
+      <div className="px-4 sm:px-6 mt-6">
+        <PageLayout
+          stats={[
+            {
+              title: "已注册后端",
+              value: backends.length,
+              subtitle: "稳定 backend_id 命名空间",
+              icon: Server,
+            },
+            {
+              title: "健康在线",
+              value: backends.filter((b) => b.health_status === "healthy").length,
+              subtitle: "协议握手正常",
+              icon: CheckCircle2,
+            },
+            {
+              title: "离线 / 降级",
+              value: backends.filter((b) => b.health_status === "offline" || b.health_status === "degraded").length,
+              subtitle: "故障自动隔离",
+              icon: AlertTriangle,
+            },
+            {
+              title: "已同步工具数",
+              value: backends.reduce((acc, b) => acc + b.tool_count, 0),
+              subtitle: "前缀无冲突聚合",
+              icon: RefreshCw,
+            },
+          ]}
+          searchPlaceholder="搜索 backend_id、显示名称或连接地址..."
+          searchValue={search}
+          onSearchChange={setSearch}
+          filterGroups={[{ label: "健康状态", options: ["全部", "健康", "异常/离线"] }]}
+          onFilterSelect={setFilterHealth}
+          addButtonLabel="新增 MCP 后端"
+          onAddClick={openCreate}
+        >
+          <DataTable
+            emptyText="尚未接入任何下游 MCP Server，点击右上角「新增 MCP 后端」开始聚合"
+            data={filtered.map((b) => ({ ...b, id: b.backend_id }))}
+            columns={[
+              {
+                key: "backend_id",
+                header: "后端标识 / 显示名称",
+                className: "w-[25%]",
+                render: (b) => (
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-semibold text-white">{b.backend_id}</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-sky-300 uppercase font-mono">
+                        {b.transport_type}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--text-tertiary)] truncate">{b.display_name}</p>
+                    {b.alias_from.length > 0 && (
+                      <p className="text-[11px] text-amber-300 font-mono truncate">
+                        兼容别名: {b.alias_from.join(", ")}
+                      </p>
+                    )}
+                  </div>
+                ),
+              },
+              {
+                key: "endpoint",
+                header: "连接入口与协议",
+                className: "w-[28%]",
+                render: (b) => (
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="font-mono text-xs text-[var(--text-secondary)] truncate">
+                      {b.transport_type === "stdio"
+                        ? `${b.command} ${b.args.join(" ")}`
+                        : b.endpoint_url}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      MCP {b.protocol_version} · 超时 {b.timeout_ms}ms · 并发上限 {b.concurrency_limit}
+                    </p>
+                  </div>
+                ),
+              },
+              {
+                key: "health",
+                header: "健康与工具同步",
+                className: "w-[23%]",
+                render: (b) => (
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] ${
+                          b.health_status === "healthy"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : b.health_status === "offline"
+                              ? "bg-red-500/20 text-red-300"
+                              : "bg-amber-500/20 text-amber-300"
+                        }`}
+                      >
+                        {b.health_status}
+                      </span>
+                      <span className="text-xs font-mono text-white">{b.tool_count} 个工具</span>
+                    </div>
+                    {b.last_error ? (
+                      <p className="text-[11px] text-red-300 truncate" title={b.last_error}>
+                        {b.last_error}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-[var(--text-muted)] truncate">
+                        前缀: {b.backend_id}__*
+                      </p>
+                    )}
+                  </div>
+                ),
+              },
+              {
+                key: "enabled",
+                header: "启用",
+                className: "w-[8%]",
+                render: (b) => (
+                  <GlassSwitch
+                    compact
+                    checked={b.enabled}
+                    onCheckedChange={async (checked) => {
+                      await adminApi.toggleBackend(b.backend_id, checked)
+                      setNotice(`${checked ? "已启用" : "已停用"}后端 ${b.backend_id}`)
+                      load()
+                    }}
+                  />
+                ),
+              },
+              {
+                key: "actions",
+                header: "操作",
+                className: "w-[16%] text-right",
+                render: (b) => (
+                  <div className="inline-flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleSync(b)}
+                      title="测试连接并同步工具列表"
+                      className="p-1.5 rounded-lg hover:bg-emerald-500/20 text-emerald-300 transition-colors"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEdit(b)}
+                      title="编辑后端配置"
+                      className="p-1.5 rounded-lg hover:bg-white/10 text-white/80 transition-colors"
+                    >
+                      <Edit className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openMigratePreview(b)}
+                      title="变更 backend_id 与兼容别名迁移"
+                      className="p-1.5 rounded-lg hover:bg-amber-500/20 text-amber-300 transition-colors"
+                    >
+                      <ArrowRightLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openDeletePreview(b)}
+                      title="查看影响并删除后端"
+                      className="p-1.5 rounded-lg hover:bg-red-500/20 text-red-400 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ),
+              },
+            ]}
+          />
+        </PageLayout>
+      </div>
+
+      {/* 新增 / 编辑后端弹窗：左右分栏（左侧表单 + 右侧命名空间与路由策略实时预览） */}
+      <GlassModal
+        isOpen={modalOpen}
+        onClose={() => setModalOpen(false)}
+        closeOnBackdrop
+        closeOnEscape
+        title={editing ? `编辑 MCP 后端 · ${editing.backend_id}` : "新增下游 MCP 后端"}
+        subtitle="网关将自动按 `{backend_id}__{original_tool_name}` 生成稳定工具名，避免多后端工具重名冲突"
+        size="4xl"
+        height="lg"
+        footer={
+          <div className="flex justify-end gap-2.5">
+            <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
+              取消
+            </GlassButton>
+            <GlassButton variant="primary" onClick={handleSave} disabled={saving}>
+              {saving ? "保存中..." : "保存后端配置"}
+            </GlassButton>
+          </div>
+        }
+      >
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs text-theme mb-1.5">
+                  稳定后端 ID (`backend_id`)
+                </label>
+                <GlassInput
+                  disabled={Boolean(editing)}
+                  placeholder="如：github / filesystem / fetch"
+                  value={form.backend_id}
+                  onChange={(e) => setForm({ ...form, backend_id: e.target.value.toLowerCase() })}
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-theme mb-1.5">显示名称</label>
+                <GlassInput
+                  placeholder="如：GitHub 官方 MCP 服务"
+                  value={form.display_name}
+                  onChange={(e) => setForm({ ...form, display_name: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs text-theme mb-1.5">接入协议类型</label>
+                <GlassSelect
+                  value={form.transport_type}
+                  onValueChange={(v) =>
+                    setForm({ ...form, transport_type: v as "http" | "stdio" })
+                  }
+                  options={[
+                    {
+                      value: "http",
+                      label: "远程 Streamable HTTP MCP",
+                      description: "通过 HTTP POST JSON-RPC / SSE 连接下游服务",
+                    },
+                    {
+                      value: "stdio",
+                      label: "本地进程 stdio MCP",
+                      description: "受控启动本地命令行子进程并通过 stdin/stdout 通信",
+                    },
+                  ]}
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-theme mb-1.5">协议版本基线</label>
+                <GlassSelect
+                  value={form.protocol_version}
+                  onValueChange={(v) => setForm({ ...form, protocol_version: v })}
+                  options={[
+                    { value: "2026-07-28", label: "2026-07-28 (最新无状态 Streamable HTTP)" },
+                    { value: "2025-06-18", label: "2025-06-18 (兼容模式)" },
+                    { value: "2025-03-26", label: "2025-03-26 (旧版 Session 兼容)" },
+                    { value: "2024-11-05", label: "2024-11-05 (早期兼容)" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            {form.transport_type === "http" ? (
+              <div className="space-y-3.5">
+                <div>
+                  <label className="block text-xs text-theme mb-1.5">HTTP MCP Endpoint URL</label>
+                  <GlassInput
+                    placeholder="http://127.0.0.1:3001/mcp"
+                    value={form.endpoint_url}
+                    onChange={(e) => setForm({ ...form, endpoint_url: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                    认证凭证 Authorization（AES-256-GCM 加密存储，留空保持原值）
+                  </label>
+                  <GlassInput
+                    type="password"
+                    placeholder={
+                      editing?.has_auth_header
+                        ? "已加密绑定密钥，输入新值可轮换覆盖"
+                        : "可选，如 Bearer sk-xxx"
+                    }
+                    value={form.auth_header || ""}
+                    onChange={(e) => setForm({ ...form, auth_header: e.target.value })}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">启动命令</label>
+                    <GlassInput
+                      placeholder="npx 或 python3"
+                      value={form.command}
+                      onChange={(e) => setForm({ ...form, command: e.target.value })}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-theme mb-1.5">命令参数（空格分隔）</label>
+                    <GlassInput
+                      placeholder="-y @modelcontextprotocol/server-memory"
+                      value={argsText}
+                      onChange={(e) => setArgsText(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                    加密环境变量（每行一个 `KEY=VALUE`，不明文落盘或进入导出包）
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={envText}
+                    onChange={(e) => setEnvText(e.target.value)}
+                    placeholder="API_KEY=xxx"
+                    className="w-full px-3.5 py-2 rounded-xl glass-input text-xs font-mono text-white"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">超时 (ms)</label>
+                <GlassInput
+                  type="number"
+                  value={form.timeout_ms}
+                  onChange={(e) =>
+                    setForm({ ...form, timeout_ms: Number(e.target.value) || 30000 })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">最大并发</label>
+                <GlassInput
+                  type="number"
+                  value={form.concurrency_limit}
+                  onChange={(e) =>
+                    setForm({ ...form, concurrency_limit: Number(e.target.value) || 16 })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">重试次数</label>
+                <GlassInput
+                  type="number"
+                  value={form.max_retries}
+                  onChange={(e) => setForm({ ...form, max_retries: Number(e.target.value) || 0 })}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 space-y-3">
+            <p className="text-xs font-medium text-[var(--text-secondary)]">
+              实时工具命名空间与路由映射预览
+            </p>
+            <CodeViewer
+              language="json"
+              filename="namespace-preview.json"
+              maxHeight="360px"
+              code={JSON.stringify(
+                {
+                  backend_id: form.backend_id || "example",
+                  namespace_rule: `${form.backend_id || "example"}__{original_tool_name}`,
+                  example_mapping: {
+                    downstream_tool: "search_repositories",
+                    gateway_exposed_tool: `${form.backend_id || "example"}__search_repositories`,
+                  },
+                  fault_isolation: {
+                    timeout_ms: form.timeout_ms,
+                    max_concurrency: form.concurrency_limit,
+                    secrets_encrypted: "AES-256-GCM (enc:v1)",
+                  },
+                },
+                null,
+                2
+              )}
+            />
+          </div>
+        </div>
+      </GlassModal>
+
+      {/* 删除前客户端影响预览弹窗 */}
+      <GlassModal
+        isOpen={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        closeOnBackdrop
+        title={`删除前影响确认 · ${deleteTarget?.backend_id || ""}`}
+        size="lg"
+        footer={
+          <div className="flex justify-end gap-2.5">
+            <GlassButton variant="ghost" onClick={() => setDeleteTarget(null)}>
+              取消
+            </GlassButton>
+            <GlassButton variant="danger" onClick={confirmDelete} disabled={saving}>
+              {saving ? "正在删除..." : "确认删除后端与工具"}
+            </GlassButton>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div className="p-3.5 rounded-xl bg-red-500/15 border border-red-500/35 text-red-200 leading-relaxed">
+            {impactPreview?.warning || "正在计算客户端受影响工具清单..."}
+          </div>
+          {impactPreview && impactPreview.affected_gateway_tools.length > 0 && (
+            <CodeViewer
+              language="json"
+              filename="affected_tools.json"
+              maxHeight="200px"
+              code={JSON.stringify(impactPreview.affected_gateway_tools, null, 2)}
+            />
+          )}
+        </div>
+      </GlassModal>
+
+      {/* backend_id 变更迁移与兼容别名窗口弹窗 */}
+      <GlassModal
+        isOpen={Boolean(migrateTarget)}
+        onClose={() => setMigrateTarget(null)}
+        closeOnBackdrop
+        title={`迁移后端 ID · ${migrateTarget?.backend_id || ""}`}
+        subtitle="支持生成新工具前缀的同时保留旧 ID 兼容路由别名，避免现有 MCP 客户端突然失效"
+        size="xl"
+        footer={
+          <div className="flex justify-end gap-2.5">
+            <GlassButton variant="ghost" onClick={() => setMigrateTarget(null)}>
+              取消
+            </GlassButton>
+            <GlassButton variant="primary" onClick={confirmMigrateId} disabled={saving}>
+              {saving ? "迁移中..." : "执行 ID 迁移"}
+            </GlassButton>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div>
+            <label className="block text-xs text-theme mb-1.5">新 `backend_id`</label>
+            <GlassInput
+              value={newBackendId}
+              onChange={(e) => refreshMigratePreview(e.target.value.toLowerCase())}
+            />
+          </div>
+          <GlassSwitch
+            checked={keepAlias}
+            onCheckedChange={setKeepAlias}
+            label="保留旧前缀兼容路由别名（推荐）"
+            description="开启后客户端继续调用旧前缀工具名时仍可平滑路由至新后端 ID"
+          />
+          {impactPreview && (
+            <CodeViewer
+              language="json"
+              filename="rename_mapping_preview.json"
+              maxHeight="220px"
+              code={JSON.stringify(impactPreview.renamed_preview, null, 2)}
+            />
+          )}
+        </div>
+      </GlassModal>
+
+      <GlassToast message={notice} onClose={() => setNotice(null)} />
+    </div>
+  )
+}

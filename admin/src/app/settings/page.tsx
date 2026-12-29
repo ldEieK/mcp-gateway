@@ -1,0 +1,827 @@
+"use client"
+
+import { useEffect, useState } from "react"
+import {
+  CodeViewer,
+  GlassButton,
+  GlassCard,
+  GlassConfirmModal,
+  GlassInput,
+  GlassSelect,
+  GlassSwitch,
+  GlassToast,
+} from "@/components/glass"
+import {
+  buildBackgroundImageCss,
+  GRADIENT_SWATCHES_DARK,
+  GRADIENT_SWATCHES_LIGHT,
+  useTheme,
+} from "@/contexts/theme-context"
+import { Slider } from "@/components/ui/slider"
+import { Button } from "@/components/ui/button"
+import {
+  adminApi,
+  BackupPreviewReport,
+  GatewaySettings,
+  PythonRuntimeSettings,
+} from "@/lib/api"
+import {
+  Shield,
+  Terminal,
+  Archive,
+  Palette,
+  Save,
+  Check,
+  Type,
+  Layers,
+  ChevronDown,
+  RotateCcw,
+  Sliders,
+  Sparkles,
+  Download,
+  Upload,
+} from "lucide-react"
+
+const DEFAULT_GW: GatewaySettings = {
+  require_mcp_token: false,
+  allow_http: true,
+  allowed_origins: [],
+  default_protocol_version: "2026-07-28",
+  enable_legacy_mcp_compat: true,
+  default_backend_timeout_ms: 30000,
+  global_rate_limit_rpm: 600,
+  public_base_url: "http://127.0.0.1:8080",
+}
+
+const DEFAULT_PY: PythonRuntimeSettings = {
+  python_bin: "python3",
+  default_env_strategy: "shared",
+  pypi_index_url: "",
+  auto_install_on_import: false,
+  script_timeout_sec: 60,
+  max_output_bytes: 262144,
+  allow_script_network: false,
+}
+
+export default function SettingsPage() {
+  const {
+    themeMode,
+    activePreset,
+    activePresetMeta,
+    applyPreset,
+    availablePresets,
+    isCurrentThemeCustomized,
+    isPresetCustomized,
+    getPresetBackground,
+    resetCurrentTheme,
+    resetAllThemes,
+    backgroundGradient,
+    updateBackgroundGradient,
+    themeColor,
+    setThemeColor,
+    availableColors,
+    themeFont,
+    setThemeFont,
+    availableFonts,
+    glassSettings,
+    setGlassPreset,
+    setGlassCustomValue,
+    resetGlassToPreset,
+  } = useTheme()
+
+  const [activeTab, setActiveTab] = useState("gateway")
+  const [glassAdvancedOpen, setGlassAdvancedOpen] = useState(false)
+  const [resetAllConfirmOpen, setResetAllConfirmOpen] = useState(false)
+
+  const [gw, setGw] = useState<GatewaySettings>(DEFAULT_GW)
+  const [originsText, setOriginsText] = useState("")
+  const [py, setPy] = useState<PythonRuntimeSettings>(DEFAULT_PY)
+  const [dataDir, setDataDir] = useState("./data")
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  // Backup & Restore state (Planning §8)
+  const [exportMode, setExportMode] = useState("full")
+  const [exporting, setExporting] = useState(false)
+  const [restoreFile, setRestoreFile] = useState<File | null>(null)
+  const [restorePreview, setRestorePreview] = useState<BackupPreviewReport | null>(null)
+  const [overwriteConflicts, setOverwriteConflicts] = useState(false)
+  const [restoring, setRestoring] = useState(false)
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const tab = new URLSearchParams(window.location.search).get("tab")
+      if (tab && ["gateway", "python", "backup", "appearance"].includes(tab)) {
+        setActiveTab(tab)
+      }
+    }
+    adminApi
+      .getSettings()
+      .then((res) => {
+        setGw(res.gateway)
+        setOriginsText((res.gateway.allowed_origins || []).join(", "))
+        setPy(res.python)
+        setDataDir(res.data_dir)
+      })
+      .catch(() => {})
+  }, [])
+
+  const handleSaveGateway = async () => {
+    setSaving(true)
+    try {
+      const next: GatewaySettings = {
+        ...gw,
+        allowed_origins: originsText
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      }
+      const saved = await adminApi.saveGatewaySettings(next)
+      setGw(saved)
+      setNotice("MCP 网关协议与安全策略已加密保存并即时生效")
+    } catch (e) {
+      setNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleSavePython = async () => {
+    setSaving(true)
+    try {
+      const saved = await adminApi.savePythonSettings(py)
+      setPy(saved)
+      setNotice("Python 3 运行环境策略已保存")
+    } catch (e) {
+      setNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleExportBackup = async () => {
+    setExporting(true)
+    try {
+      const { filename, blob } = await adminApi.exportBackupBlob({ mode: exportMode })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = filename
+      a.click()
+      URL.revokeObjectURL(url)
+      setNotice(`已导出迁移备份包 ${filename}（不含明文密钥）`)
+    } catch (e) {
+      setNotice(`导出失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const handleSelectRestoreFile = async (file: File | null) => {
+    setRestoreFile(file)
+    setRestorePreview(null)
+    if (!file) return
+    try {
+      const preview = await adminApi.previewBackup(file)
+      setRestorePreview(preview)
+      setNotice("备份包 SHA-256 完整性校验通过，请查看恢复前预检清单")
+    } catch (e) {
+      setNotice(`备份包预检失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const handleExecuteRestore = async () => {
+    if (!restoreFile) return
+    setRestoring(true)
+    try {
+      const res = await adminApi.restoreBackup(restoreFile, overwriteConflicts)
+      setNotice(
+        `恢复完成：已导入 ${res.restored_backends} 个后端与 ${res.restored_skills} 个技能`
+      )
+    } catch (e) {
+      setNotice(`恢复失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setRestoring(false)
+    }
+  }
+
+  const tabs = [
+    { id: "gateway", name: "HTTP / 协议与安全", icon: Shield },
+    { id: "python", name: "Python 3 运行策略", icon: Terminal },
+    { id: "backup", name: "备份恢复与跨环境迁移", icon: Archive },
+    { id: "appearance", name: "外观与毛玻璃", icon: Palette },
+  ]
+
+  return (
+    <div className="pb-8">
+      <div className="px-4 sm:px-6 space-y-4 sm:space-y-6 mt-6">
+        <div className="flex flex-col lg:flex-row gap-4 sm:gap-6">
+          <div className="lg:w-64">
+            <GlassCard className="p-3">
+              <nav className="space-y-1">
+                {tabs.map((tab) => {
+                  const Icon = tab.icon
+                  return (
+                    <Button
+                      key={tab.id}
+                      variant="ghost"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`w-full justify-start gap-2.5 h-10 px-3 text-sm rounded-xl transition-colors ${
+                        activeTab === tab.id
+                          ? "bg-[rgba(var(--theme-primary-rgb),0.14)] ring-1 ring-[rgba(var(--theme-primary-rgb),0.45)] text-theme font-medium"
+                          : "font-normal text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                      {tab.name}
+                    </Button>
+                  )
+                })}
+              </nav>
+            </GlassCard>
+          </div>
+
+          <div className="flex-1 space-y-6">
+            {activeTab === "gateway" && (
+              <GlassCard className="p-6 space-y-5">
+                <div>
+                  <h3 className="text-lg font-medium text-white">MCP 网关协议、HTTP 部署与 Origin 防护</h3>
+                  <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                    当前持久化数据目录：<code className="text-sky-300">{dataDir}</code>（相对路径设计，可整目录搬迁或挂载 Docker Volume）
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">对外公开基础 URL</label>
+                    <GlassInput
+                      placeholder="http://127.0.0.1:8080 或 https://mcp.example.com"
+                      value={gw.public_base_url}
+                      onChange={(e) => setGw({ ...gw, public_base_url: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">首选对外 MCP 协议版本</label>
+                    <GlassSelect
+                      value={gw.default_protocol_version}
+                      onValueChange={(v) => setGw({ ...gw, default_protocol_version: v })}
+                      options={[
+                        { value: "2026-07-28", label: "2026-07-28 (官方最新无状态 Streamable HTTP)" },
+                        { value: "2025-06-18", label: "2025-06-18" },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                      Allowed Origins 白名单（逗号分隔，留空允许无 Origin CLI 客户端）
+                    </label>
+                    <GlassInput
+                      placeholder="https://mcp.example.com, http://localhost:3000"
+                      value={originsText}
+                      onChange={(e) => setOriginsText(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                      单客户端全局限流阈值 (RPM)
+                    </label>
+                    <GlassInput
+                      type="number"
+                      value={gw.global_rate_limit_rpm}
+                      onChange={(e) =>
+                        setGw({ ...gw, global_rate_limit_rpm: Number(e.target.value) || 600 })
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <GlassSwitch
+                    checked={gw.require_mcp_token}
+                    onCheckedChange={(v) => setGw({ ...gw, require_mcp_token: v })}
+                    label="强制 `/mcp` 客户端提供 Bearer API Token 认证"
+                    description="认证与传输加密独立配置：即使在内网纯 HTTP 部署下也可开启认证"
+                  />
+                  <GlassSwitch
+                    checked={gw.enable_legacy_mcp_compat}
+                    onCheckedChange={(v) => setGw({ ...gw, enable_legacy_mcp_compat: v })}
+                    label="启用旧版 MCP 客户端兼容层 (2025-03-26 / 2024-11-05)"
+                    description="开启后自动协商旧版 Session Header；不支持的未知版本仍返回可诊断标准错误"
+                  />
+                </div>
+
+                <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                  <p className="text-xs font-medium text-white">公网 HTTPS 反向代理建议配置 (Nginx)</p>
+                  <CodeViewer
+                    language="text"
+                    filename="nginx-mcp-gateway.conf"
+                    maxHeight="150px"
+                    code={`location /mcp {\n    proxy_pass http://127.0.0.1:8080/mcp;\n    proxy_http_version 1.1;\n    proxy_buffering off;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n}`}
+                  />
+                </div>
+
+                <GlassButton variant="primary" onClick={handleSaveGateway} disabled={saving}>
+                  <Save className="w-4 h-4" /> {saving ? "保存中..." : "保存网关策略"}
+                </GlassButton>
+              </GlassCard>
+            )}
+
+            {activeTab === "python" && (
+              <GlassCard className="p-6 space-y-5">
+                <div>
+                  <h3 className="text-lg font-medium text-white">Python 3 技能运行环境与资源边界</h3>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    本期仅开放 Python 3 运行时；无脚本技能不会创建虚拟环境，导入时绝不自动运行技能脚本
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">全局默认虚拟环境策略</label>
+                    <GlassSelect
+                      value={py.default_env_strategy}
+                      onValueChange={(v) => setPy({ ...py, default_env_strategy: v })}
+                      options={[
+                        {
+                          value: "shared",
+                          label: "默认共享基础环境 (shared) + 冲突按需隔离",
+                        },
+                        {
+                          value: "isolated",
+                          label: "默认每技能独立虚拟环境 (isolated)",
+                        },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-theme mb-1.5">Python 3 解释器命令</label>
+                    <GlassInput
+                      value={py.python_bin}
+                      onChange={(e) => setPy({ ...py, python_bin: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                      PyPI 镜像索引地址（留空使用官方 PyPI，可填企业内网镜像）
+                    </label>
+                    <GlassInput
+                      placeholder="例如：https://pypi.tuna.tsinghua.edu.cn/simple"
+                      value={py.pypi_index_url}
+                      onChange={(e) => setPy({ ...py, pypi_index_url: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                      单次脚本执行超时上限 (秒)
+                    </label>
+                    <GlassInput
+                      type="number"
+                      value={py.script_timeout_sec}
+                      onChange={(e) =>
+                        setPy({ ...py, script_timeout_sec: Number(e.target.value) || 60 })
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <GlassSwitch
+                    checked={py.auto_install_on_import}
+                    onCheckedChange={(v) => setPy({ ...py, auto_install_on_import: v })}
+                    label="技能导入后无冲突时自动创建依赖安装后台任务"
+                    description="即使开启也仅执行 pip 依赖准备（任务中心全程可见），绝不自动执行技能脚本本身"
+                  />
+                  <GlassSwitch
+                    checked={py.allow_script_network}
+                    onCheckedChange={(v) => setPy({ ...py, allow_script_network: v })}
+                    label="允许技能 Python 脚本发起外部网络请求"
+                    description="默认关闭以降低不可信第三方技能外传数据风险"
+                  />
+                </div>
+
+                <GlassButton variant="primary" onClick={handleSavePython} disabled={saving}>
+                  <Save className="w-4 h-4" /> {saving ? "保存中..." : "保存 Python 策略"}
+                </GlassButton>
+              </GlassCard>
+            )}
+
+            {activeTab === "backup" && (
+              <div className="space-y-5">
+                <GlassCard className="p-6 space-y-4">
+                  <div>
+                    <h3 className="text-lg font-medium text-white">导出统一迁移备份包 (.zip)</h3>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      包含 `manifest.json`、SHA-256 文件校验摘要、原始技能目录与 Python 依赖锁定清单；默认剔除明文密钥与不可跨架构的虚拟环境二进制目录
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                    <div>
+                      <label className="block text-xs text-theme mb-1.5">导出范围</label>
+                      <GlassSelect
+                        value={exportMode}
+                        onValueChange={setExportMode}
+                        options={[
+                          { value: "full", label: "全量导出（网关配置 + 后端定义 + 完整技能库）" },
+                          { value: "config_only", label: "仅导出核心配置与 MCP 后端定义" },
+                          { value: "skills_only", label: "仅导出 Agent Skills 技能库与依赖清单" },
+                        ]}
+                      />
+                    </div>
+                    <div>
+                      <GlassButton
+                        variant="primary"
+                        onClick={handleExportBackup}
+                        disabled={exporting}
+                      >
+                        <Download className="w-4 h-4" />
+                        {exporting ? "正在打包校验..." : "生成并下载迁移包"}
+                      </GlassButton>
+                    </div>
+                  </div>
+                </GlassCard>
+
+                <GlassCard className="p-6 space-y-4">
+                  <div>
+                    <h3 className="text-lg font-medium text-white">从备份包预检与恢复</h3>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      选择备份包后先自动验证 `manifest.json` 与 SHA-256 完整性，并展示同名冲突与需重新绑定的密钥提示
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                    <div className="space-y-4">
+                      <div className="p-5 rounded-2xl border border-dashed border-white/20 bg-white/[0.02] space-y-2">
+                        <label className="block text-xs text-white font-medium">
+                          上传 `mcp_gateway_backup_*.zip`
+                        </label>
+                        <input
+                          type="file"
+                          accept=".zip"
+                          onChange={(e) => handleSelectRestoreFile(e.target.files?.[0] || null)}
+                          className="block text-xs text-[var(--text-secondary)]"
+                        />
+                      </div>
+
+                      <GlassSwitch
+                        checked={overwriteConflicts}
+                        onCheckedChange={setOverwriteConflicts}
+                        label="允许覆盖当前环境中的同名后端与同名技能"
+                        description="关闭时将自动跳过已存在的同名项，仅恢复缺失项"
+                      />
+
+                      <GlassButton
+                        variant="primary"
+                        disabled={!restorePreview || restoring}
+                        onClick={handleExecuteRestore}
+                      >
+                        <Upload className="w-4 h-4" />
+                        {restoring ? "正在恢复并复检依赖..." : "确认执行迁移恢复"}
+                      </GlassButton>
+                    </div>
+
+                    <div>
+                      <p className="text-xs text-[var(--text-tertiary)] mb-1.5">
+                        备份包预检与冲突预览清单
+                      </p>
+                      <CodeViewer
+                        language="json"
+                        filename="restore_preflight.json"
+                        maxHeight="280px"
+                        code={
+                          restorePreview
+                            ? JSON.stringify(restorePreview, null, 2)
+                            : "// 上传备份 ZIP 包后在此显示格式版本、SHA-256 校验结果、冲突项与缺失密钥提示"
+                        }
+                      />
+                    </div>
+                  </div>
+                </GlassCard>
+              </div>
+            )}
+
+            {activeTab === "appearance" && (
+              <div className="space-y-6">
+                <GlassCard className="p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-lg bg-[rgba(255,255,255,var(--ui-opacity-10))] flex items-center justify-center shrink-0">
+                        <Sparkles className="w-5 h-5 text-theme" />
+                      </div>
+                      <div>
+                        <h3 className="text-lg font-medium text-white">一键主题预设</h3>
+                        <p className="text-[var(--text-muted)] text-sm">
+                          内置 6 套暗色 / 明亮风格，每套主题支持独立微调并单独记忆
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <GlassButton
+                        size="sm"
+                        onClick={() => {
+                          resetCurrentTheme()
+                          setNotice(`已将「${activePresetMeta.name}」恢复为默认配色与渐变`)
+                        }}
+                        disabled={!isCurrentThemeCustomized}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        重置当前主题
+                      </GlassButton>
+                      <GlassButton
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setResetAllConfirmOpen(true)}
+                      >
+                        恢复全部默认
+                      </GlassButton>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                    {availablePresets.map((preset) => {
+                      const selected = activePreset === preset.id
+                      const customized = isPresetCustomized(preset.id)
+                      const bgCfg = getPresetBackground(preset.id)
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => applyPreset(preset.id)}
+                          className={`text-left p-3.5 rounded-2xl border transition-all duration-200 ${
+                            selected
+                              ? "border-[rgba(var(--theme-primary-rgb),0.7)] ring-1 ring-[rgba(var(--theme-primary-rgb),0.45)] bg-[rgba(var(--theme-primary-rgb),0.1)]"
+                              : "border-[rgba(255,255,255,var(--glass-border-opacity))] bg-white/[0.03] hover:bg-white/[0.06]"
+                          }`}
+                        >
+                          <div
+                            className="h-16 rounded-xl mb-3 p-2.5 flex items-end justify-between border border-white/15 relative overflow-hidden"
+                            style={{
+                              backgroundColor: bgCfg.baseFrom,
+                              backgroundImage: buildBackgroundImageCss(bgCfg),
+                            }}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="w-6 h-2.5 rounded-full"
+                                style={{ backgroundColor: preset.previewAccent }}
+                              />
+                              <span
+                                className="w-10 h-2.5 rounded-full"
+                                style={{
+                                  backgroundColor:
+                                    preset.mode === "light"
+                                      ? "rgba(30,41,59,0.18)"
+                                      : "rgba(255,255,255,0.22)",
+                                }}
+                              />
+                            </div>
+                            <span
+                              className="text-[10px] font-medium px-2 py-0.5 rounded-full"
+                              style={{
+                                backgroundColor:
+                                  preset.mode === "light"
+                                    ? "rgba(255,255,255,0.88)"
+                                    : "rgba(0,0,0,0.48)",
+                                color: preset.mode === "light" ? "#1e293b" : "#f8fafc",
+                              }}
+                            >
+                              {customized ? "已微调" : preset.tag}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-sm font-semibold text-white">{preset.name}</p>
+                            {selected && <Check className="w-4 h-4 text-theme shrink-0" />}
+                          </div>
+                          <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                            {preset.description}
+                          </p>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </GlassCard>
+
+                <GlassCard className="p-6 space-y-5">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-lg bg-[rgba(255,255,255,var(--ui-opacity-10))] flex items-center justify-center shrink-0">
+                      <Sliders className="w-5 h-5 text-theme" />
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-medium text-white">
+                        背景渐变微调 · {activePresetMeta.name}
+                      </h3>
+                      <p className="text-[var(--text-muted)] text-sm">
+                        针对当前主题单独微调底色线性渐变、角度与双色氛围光晕
+                      </p>
+                    </div>
+                  </div>
+
+                  <GlassSwitch
+                    checked={backgroundGradient.enabled}
+                    onCheckedChange={(v) => updateBackgroundGradient({ enabled: v })}
+                    label="启用背景线性渐变与双氛围光晕"
+                  />
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                    {(themeMode === "light" ? GRADIENT_SWATCHES_LIGHT : GRADIENT_SWATCHES_DARK).map(
+                      (sw) => (
+                        <button
+                          key={sw.name}
+                          type="button"
+                          onClick={() =>
+                            updateBackgroundGradient({
+                              enabled: true,
+                              baseFrom: sw.baseFrom,
+                              baseTo: sw.baseTo,
+                              glow1Color: sw.glow1Color,
+                              glow2Color: sw.glow2Color,
+                            })
+                          }
+                          className="p-2 rounded-xl border border-white/10 hover:border-[rgba(var(--theme-primary-rgb),0.45)] text-left"
+                        >
+                          <div
+                            className="h-8 rounded-lg mb-1.5 border border-white/15"
+                            style={{
+                              backgroundColor: sw.baseFrom,
+                              backgroundImage: buildBackgroundImageCss({
+                                ...backgroundGradient,
+                                enabled: true,
+                                baseFrom: sw.baseFrom,
+                                baseTo: sw.baseTo,
+                                glow1Color: sw.glow1Color,
+                                glow2Color: sw.glow2Color,
+                              }),
+                            }}
+                          />
+                          <span className="text-[11px] font-medium text-white block truncate">
+                            {sw.name}
+                          </span>
+                        </button>
+                      )
+                    )}
+                  </div>
+
+                  <Slider
+                    label="线性渐变角度"
+                    value={backgroundGradient.angle}
+                    onChange={(v) => updateBackgroundGradient({ angle: v })}
+                    min={0}
+                    max={360}
+                    step={5}
+                    valueLabel={`${backgroundGradient.angle}°`}
+                  />
+                </GlassCard>
+
+                <GlassCard className="p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-lg bg-[rgba(255,255,255,var(--ui-opacity-10))] flex items-center justify-center shrink-0">
+                        <Palette className="w-5 h-5 text-theme" />
+                      </div>
+                      <div>
+                        <h3 className="text-lg font-medium text-white">主题强调色</h3>
+                        <p className="text-[var(--text-muted)] text-sm">
+                          自动适配当前明暗模式的按钮与文字对比度
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      {availableColors.map(({ key, colors }) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setThemeColor(key)}
+                          className={`w-6 h-6 rounded-full transition-all ${
+                            themeColor === key
+                              ? "ring-2 ring-white ring-offset-2 ring-offset-transparent scale-110"
+                              : "hover:scale-110"
+                          }`}
+                          style={{ background: colors.gradientFrom }}
+                          title={colors.name}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </GlassCard>
+
+                <GlassCard className="p-6">
+                  <div className="flex items-center gap-3 mb-6">
+                    <div className="w-10 h-10 rounded-lg bg-[rgba(255,255,255,var(--ui-opacity-10))] flex items-center justify-center shrink-0">
+                      <Layers className="w-5 h-5 text-theme" />
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-medium text-white">毛玻璃质感强度</h3>
+                      <p className="text-[var(--text-muted)] text-sm">实时调整面板透明度与模糊度</p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 mb-4">
+                    {(["off", "subtle", "normal", "strong", "custom"] as const).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => preset !== "custom" && setGlassPreset(preset)}
+                        disabled={preset === "custom"}
+                        className={`px-3 py-2 rounded-lg text-sm font-medium transition-all glass ${
+                          glassSettings.preset === preset
+                            ? "ring-1 ring-[rgba(var(--theme-primary-rgb),0.55)] text-theme"
+                            : preset === "custom"
+                              ? "text-[var(--text-muted)] opacity-50 cursor-not-allowed"
+                              : "text-[var(--text-tertiary)] hover:text-white"
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGlassAdvancedOpen(!glassAdvancedOpen)}
+                    className="flex items-center justify-between w-full text-[var(--text-tertiary)] hover:text-white"
+                  >
+                    <span className="text-sm font-medium">高级微调</span>
+                    <ChevronDown
+                      className={`w-4 h-4 transition-transform ${glassAdvancedOpen ? "rotate-180" : ""}`}
+                    />
+                  </button>
+                  {glassAdvancedOpen && (
+                    <div className="mt-4 space-y-4 pt-4 border-t border-[rgba(255,255,255,var(--glass-border-opacity))]">
+                      <Slider
+                        label="背景透明度"
+                        value={Math.round(glassSettings.opacity * 100)}
+                        onChange={(v) => setGlassCustomValue("opacity", v / 100)}
+                        min={0}
+                        max={20}
+                        step={1}
+                        valueLabel={`${Math.round(glassSettings.opacity * 100)}%`}
+                      />
+                      <Slider
+                        label="模糊半径"
+                        value={glassSettings.blur}
+                        onChange={(v) => setGlassCustomValue("blur", v)}
+                        min={0}
+                        max={40}
+                        step={2}
+                        valueLabel={`${glassSettings.blur}px`}
+                      />
+                      {glassSettings.preset === "custom" && (
+                        <GlassButton
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => resetGlassToPreset(activePresetMeta.glassPreset)}
+                        >
+                          重置毛玻璃为当前主题默认
+                        </GlassButton>
+                      )}
+                    </div>
+                  )}
+                </GlassCard>
+
+                <GlassCard className="p-6">
+                  <div className="flex items-center gap-3 mb-4">
+                    <div className="w-10 h-10 rounded-lg bg-[rgba(255,255,255,var(--ui-opacity-10))] flex items-center justify-center shrink-0">
+                      <Type className="w-5 h-5 text-theme" />
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-medium text-white">界面字体</h3>
+                      <p className="text-[var(--text-muted)] text-sm">切换管理台英数与界面排版字体</p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    {availableFonts.map(({ key, config }) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setThemeFont(key)}
+                        className={`p-2.5 rounded-xl glass text-xs flex items-center justify-between transition-colors ${
+                          themeFont === key
+                            ? "ring-1 ring-[rgba(var(--theme-primary-rgb),0.55)] text-theme font-medium"
+                            : "text-[var(--text-secondary)] hover:text-white"
+                        }`}
+                      >
+                        <span style={{ fontFamily: config.fontFamily }}>{config.name}</span>
+                        {themeFont === key && <Check className="w-3.5 h-3.5" />}
+                      </button>
+                    ))}
+                  </div>
+                </GlassCard>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <GlassConfirmModal
+        isOpen={resetAllConfirmOpen}
+        onClose={() => setResetAllConfirmOpen(false)}
+        onConfirm={() => {
+          resetAllThemes()
+          setResetAllConfirmOpen(false)
+          setNotice("已恢复全部默认外观主题设置")
+        }}
+        title="确认恢复全部外观默认"
+        description="确定清空所有主题预设的自定义微调并恢复默认吗？"
+        confirmLabel="确认恢复"
+      />
+
+      <GlassToast message={notice} onClose={() => setNotice(null)} />
+    </div>
+  )
+}

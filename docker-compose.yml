@@ -1,0 +1,32 @@
+services:
+  mcp-gateway-server:
+    image: rust:1.85-bookworm
+    working_dir: /app/server
+    command: cargo run --release
+    ports:
+      - "8080:8080"
+    environment:
+      - SERVER_HOST=0.0.0.0
+      - SERVER_PORT=8080
+      - DATA_DIR=/app/data
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - MASTER_KEY=${MASTER_KEY:-change-this-32byte-master-key-in-prod}
+    volumes:
+      - ./:/app
+      - ./data:/app/data
+    restart: unless-stopped
+
+  mcp-gateway-admin:
+    image: node:22-bookworm-slim
+    working_dir: /app/admin
+    command: sh -c "npm install && npm run admin:build && npm run admin:start"
+    ports:
+      - "3000:3000"
+    environment:
+      - BACKEND_URL=http://mcp-gateway-server:8080
+    volumes:
+      - ./admin:/app/admin
+    depends_on:
+      - mcp-gateway-server
+    restart: unless-stopped

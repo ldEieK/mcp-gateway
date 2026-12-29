@@ -1,0 +1,40 @@
+# ==============================================================================
+# MCP Gateway & Agent Skills Center 启动配置文件 (TOML)
+#
+# 配置加载优先级（由低到高，后者覆盖前者）：
+#   1. 内置默认值
+#   2. config.toml（或环境变量 APP_CONFIG 指定路径）
+#   3. config.local.toml（可选本地私有覆盖，已加入 .gitignore）
+#   4. .env 文件与操作系统环境变量（最高优先级）
+# ==============================================================================
+
+[server]
+host = "0.0.0.0"
+port = 8080
+allow_http = true
+allowed_origins = []
+
+[auth]
+# 管理端访问口令（为空时允许内网免密访问管理台，公网部署强烈建议配置）
+admin_token = ""
+# 客户端调用 /mcp 是否强制要求 API Token（也可在管理台系统设置动态调整）
+require_mcp_token = false
+# AES-256-GCM 凭证加密主密钥（迁移到新环境后使用相同主密钥即可解密已绑定密钥，或重新绑定密钥）
+master_key = "dev-master-key-change-me-in-production-32bytes"
+
+[storage]
+# 迁移友好相对数据目录，不依赖机器绝对路径
+data_dir = "./data"
+database_url = ""
+max_connections = 12
+
+[python]
+python_bin = "python3"
+default_env_strategy = "shared"
+pypi_index_url = ""
+auto_install_on_import = false
+script_timeout_sec = 60
+max_output_bytes = 262144
+
+[public]
+public_base_url = "http://127.0.0.1:8080"

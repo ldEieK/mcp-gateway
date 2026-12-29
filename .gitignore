@@ -1,0 +1,16 @@
+# Rust
+/server/target/
+/server/data/
+/server/config.local.toml
+/server/.env
+
+# Frontend
+/admin/node_modules/
+/admin/.next/
+/admin/out/
+/admin/.env.local
+
+# Runtime & OS
+/data/
+.DS_Store
+*.log
