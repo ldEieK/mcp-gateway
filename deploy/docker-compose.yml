@@ -1,0 +1,28 @@
+services:
+  mcp-gateway:
+    image: ${MCP_GATEWAY_IMAGE:-ghcr.io/ldeiek/mcp-gateway:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: mcp-gateway
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      MASTER_KEY: ${MASTER_KEY:-change-this-32byte-master-key-in-prod}
+      REQUIRE_MCP_TOKEN: ${REQUIRE_MCP_TOKEN:-false}
+      PYPI_INDEX_URL: ${PYPI_INDEX_URL:-}
+    volumes:
+      - ./data:/opt/mcp-gateway/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

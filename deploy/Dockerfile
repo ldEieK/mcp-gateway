@@ -48,8 +48,8 @@ WORKDIR /opt/mcp-gateway
 
 COPY --from=rust-builder /build/server/target/release/mcp-gateway-server /opt/mcp-gateway/bin/mcp-gateway-server
 COPY --from=admin-builder /build/admin /opt/mcp-gateway/admin
-COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
-COPY docker/entrypoint.sh /opt/mcp-gateway/entrypoint.sh
+COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+COPY deploy/entrypoint.sh /opt/mcp-gateway/entrypoint.sh
 RUN chmod +x /opt/mcp-gateway/bin/mcp-gateway-server /opt/mcp-gateway/entrypoint.sh \
     && mkdir -p /opt/mcp-gateway/data
 
