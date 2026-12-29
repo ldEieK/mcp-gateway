@@ -492,11 +492,7 @@ export default function BackendsPage() {
                       </span>
                     </div>
                     <p className="text-xs text-[var(--text-tertiary)] truncate">{b.display_name}</p>
-                    {b.alias_from.length > 0 && (
-                      <p className="text-[11px] text-amber-300 font-mono truncate">
-                        兼容别名: {b.alias_from.join(", ")}
-                      </p>
-                    )}
+
                   </div>
                 ),
               },
@@ -682,7 +678,7 @@ export default function BackendsPage() {
                 {editing && form.backend_id.trim() !== editing.backend_id && (
                   <p className="mt-1 text-[11px] text-amber-300/90">
                     保存后将把前缀由 <code className="font-mono">{editing.backend_id}_</code> 迁移为{" "}
-                    <code className="font-mono">{form.backend_id.trim() || "?"}_</code>，并自动保留旧前缀兼容路由
+                    <code className="font-mono">{form.backend_id.trim() || "?"}_</code>，并同步更新该后端的工具前缀
                   </p>
                 )}
               </div>

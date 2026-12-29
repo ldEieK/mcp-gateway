@@ -239,6 +239,23 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    // Migration v4: remove legacy compat aliases created by earlier ID renames
+    let has_v4: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 4")
+            .fetch_optional(pool)
+            .await?;
+    if has_v4.is_none() {
+        sqlx::query("DELETE FROM backend_aliases")
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (4, 'clear_legacy_backend_aliases', ?)",
+        )
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    }
+
     // Recover any tasks interrupted by an earlier server shutdown/crash so UI shows accurate 'unknown' status
     sqlx::query(
         "UPDATE background_tasks

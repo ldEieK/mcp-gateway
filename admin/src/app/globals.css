@@ -39,7 +39,7 @@
 
     /* Font */
     --font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-    --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+    --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
 
     /* Configurable Background & Gradient */
     --theme-bg-color: #090a0d;
@@ -98,6 +98,10 @@
     color-scheme: dark;
     overflow-y: scroll;
     scrollbar-gutter: stable;
+  }
+
+  .font-mono, code, pre, kbd, samp {
+    font-family: var(--font-mono) !important;
   }
 
   body {

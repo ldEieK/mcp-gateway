@@ -32,8 +32,8 @@ use crate::{
         },
         mcp_gateway::{
             delete_backend, list_aggregated_tools, list_backends, list_recent_tool_calls,
-            migrate_backend_id, preview_backend_impact, test_backend_connection, route_and_call_tool,
-            spawn_backend_sync_task, upsert_backend, UpsertBackendInput,
+            migrate_backend_id, preview_backend_impact, route_and_call_tool,
+            spawn_backend_sync_task, test_backend_connection, upsert_backend, UpsertBackendInput,
         },
         python_env::{
             cleanup_orphan_venvs, execute_skill_script, probe_python_overview,
@@ -165,10 +165,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/settings", get(api_get_settings))
         .route("/api/admin/settings/gateway", put(api_save_gateway_settings))
         .route("/api/admin/settings/python", put(api_save_python_settings))
+        .route("/api/admin/system/restart", post(api_restart_server))
         .route("/api/admin/backup/export", post(api_export_backup))
         .route("/api/admin/backup/preview", post(api_preview_backup))
         .route("/api/admin/backup/restore", post(api_restore_backup))
-        .route("/api/admin/system/restart", post(api_restart_server))
 }
 
 async fn get_dashboard(State(state): State<AppState>) -> AppResult<Json<ApiResponse<Value>>> {
@@ -271,7 +271,7 @@ async fn api_update_backend(
     let requested_id = input.backend_id.trim().to_string();
     let mut renamed_from: Option<String> = None;
     if !requested_id.is_empty() && requested_id != backend_id {
-        let migrated = migrate_backend_id(&state, &backend_id, &requested_id, true).await?;
+        let migrated = migrate_backend_id(&state, &backend_id, &requested_id, false).await?;
         renamed_from = Some(backend_id);
         input.backend_id = migrated.backend_id;
     } else {

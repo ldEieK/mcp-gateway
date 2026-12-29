@@ -563,6 +563,12 @@ pub async fn migrate_backend_id(
         .bind(&now)
         .execute(&mut *tx)
         .await?;
+    } else {
+        sqlx::query("DELETE FROM backend_aliases WHERE target_backend_id = ? OR old_backend_id = ?")
+            .bind(&new_id)
+            .bind(old_id)
+            .execute(&mut *tx)
+            .await?;
     }
 
     tx.commit().await?;
@@ -897,6 +903,7 @@ pub async fn test_backend_connection(
         return Err(AppError::BadRequest("请先填写 stdio 启动命令".to_string()));
     }
 
+    // If editing an existing backend and secrets were left blank, reuse stored encrypted headers/env
     let mut auth_header = input.auth_header.trim().to_string();
     let mut custom_headers: HashMap<String, String> = input
         .custom_headers

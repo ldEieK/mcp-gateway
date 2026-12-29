@@ -159,7 +159,7 @@ export default function DashboardPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs font-mono">
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs">
                 <span className="text-[var(--text-muted)]">MCP:</span>
                 <span className="text-sky-300">{mcpEndpointText}</span>
                 <button
@@ -176,7 +176,7 @@ export default function DashboardPage() {
                 </button>
               </div>
 
-              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs font-mono">
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs">
                 <span className="text-[var(--text-muted)]">Skills 索引:</span>
                 <span className="text-emerald-300">{skillsEndpointText}</span>
                 <button
@@ -343,7 +343,7 @@ export default function DashboardPage() {
                             ({b.display_name})
                           </span>
                         </div>
-                        <span className="text-[var(--text-tertiary)] font-mono shrink-0">
+                        <span className="text-[var(--text-tertiary)] tabular-nums shrink-0">
                           {b.tool_count} 工具
                         </span>
                       </div>

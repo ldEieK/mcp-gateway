@@ -238,7 +238,7 @@ export default function TasksPage() {
                         />
                       </div>
                     ) : (
-                      <p className="text-[11px] font-mono text-[var(--text-muted)] truncate">
+                      <p className="text-[11px] text-[var(--text-muted)] truncate">
                         阶段: {t.stage} {t.current_item ? `· ${t.current_item}` : ""}
                       </p>
                     )}

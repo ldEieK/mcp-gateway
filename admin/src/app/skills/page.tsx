@@ -411,7 +411,7 @@ export default function SkillsPage() {
                 header: "资源",
                 className: "w-[8%]",
                 render: (s) => (
-                  <span className="text-xs font-mono text-[var(--text-tertiary)]">
+                  <span className="text-xs tabular-nums text-[var(--text-tertiary)]">
                     {s.file_count} 文件
                   </span>
                 ),
