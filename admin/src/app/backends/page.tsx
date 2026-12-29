@@ -294,7 +294,7 @@ export default function BackendsPage() {
         >
           <DataTable
             loading={loading}
-            loadingText="正在加载下游 MCP 后端列表..."
+            loadingText="正在同步下游 MCP 后端列表..."
             emptyText="尚未接入任何下游 MCP Server，点击右上角「新增 MCP 后端」开始聚合"
             data={filtered.map((b) => ({ ...b, id: b.backend_id }))}
             columns={[
@@ -430,12 +430,10 @@ export default function BackendsPage() {
         </PageLayout>
       </div>
 
-      {/* 新增 / 编辑后端弹窗：左右分栏（左侧表单 + 右侧命名空间与路由策略实时预览） */}
+      {/* 新增 / 编辑后端弹窗：禁止点击外部遮罩或按 Esc 误关弹窗导致已填多参数丢失 */}
       <GlassModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
-        closeOnBackdrop
-        closeOnEscape
         title={editing ? `编辑 MCP 后端 · ${editing.backend_id}` : "新增下游 MCP 后端"}
         subtitle="网关将自动按 `{backend_id}__{original_tool_name}` 生成稳定工具名，避免多后端工具重名冲突"
         size="4xl"
@@ -639,7 +637,6 @@ export default function BackendsPage() {
       <GlassModal
         isOpen={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
-        closeOnBackdrop
         title={`删除前影响确认 · ${deleteTarget?.backend_id || ""}`}
         size="lg"
         footer={
@@ -672,7 +669,6 @@ export default function BackendsPage() {
       <GlassModal
         isOpen={Boolean(migrateTarget)}
         onClose={() => setMigrateTarget(null)}
-        closeOnBackdrop
         title={`迁移后端 ID · ${migrateTarget?.backend_id || ""}`}
         subtitle="支持生成新工具前缀的同时保留旧 ID 兼容路由别名，避免现有 MCP 客户端突然失效"
         size="xl"

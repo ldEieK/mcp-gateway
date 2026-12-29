@@ -16,9 +16,9 @@ interface GlassDrawerProps {
 }
 
 const WIDTH_MAP = {
-  md: "max-w-lg",
-  lg: "max-w-2xl",
-  xl: "max-w-3xl",
+  md: "sm:w-[480px] sm:max-w-[92vw]",
+  lg: "sm:w-[52vw] sm:min-w-[580px] sm:max-w-[1160px]",
+  xl: "sm:w-[66vw] sm:min-w-[780px] sm:max-w-[1640px]",
 }
 
 const TRANSITION_MS = 210

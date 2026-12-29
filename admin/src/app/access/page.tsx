@@ -154,7 +154,7 @@ export default function AccessControlPage() {
 
           <DataTable
             loading={loading}
-            loadingText="正在加载已签发客户端 API Token..."
+            loadingText="正在同步已签发客户端 API Token..."
             emptyText="尚未签发客户端 API Token"
             data={tokens}
             columns={[
@@ -239,7 +239,7 @@ export default function AccessControlPage() {
           </div>
           <DataTable
             loading={loading}
-            loadingText="正在加载管理与执行审计日志..."
+            loadingText="正在同步管理与执行审计日志..."
             emptyText="暂无审计记录"
             data={audits.slice(0, 30)}
             columns={[
@@ -284,11 +284,10 @@ export default function AccessControlPage() {
         </GlassCard>
       </div>
 
-      {/* 签发新 Token 弹窗 */}
+      {/* 签发新 Token 弹窗：禁止误点遮罩关闭 */}
       <GlassModal
         isOpen={createOpen}
         onClose={() => setCreateOpen(false)}
-        closeOnBackdrop
         title="签发客户端 API Token"
         subtitle="数据库仅存储 SHA-256 哈希，明文 Token 仅在创建成功后展示一次"
         size="lg"

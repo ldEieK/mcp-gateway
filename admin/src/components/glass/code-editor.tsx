@@ -1,8 +1,8 @@
 "use client"
 
 import { cn } from "@/lib/utils"
-import { Check, Copy, Download, Maximize2, Minimize2 } from "lucide-react"
-import { KeyboardEvent, useRef, useState } from "react"
+import { Check, Copy, Download, Maximize2, Minimize2, WrapText } from "lucide-react"
+import { KeyboardEvent, useEffect, useRef, useState } from "react"
 
 interface CodeEditorProps {
   value: string
@@ -114,14 +114,14 @@ export function CodeEditor({
       )}
     >
       <div className="flex items-center justify-between px-3 py-2 bg-white/[0.03] border-b border-white/[0.07] text-xs">
-        <div className="flex items-center gap-2 text-[var(--text-muted)] font-mono">
-          <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] uppercase text-white/80">
+        <div className="flex items-center gap-2 text-[var(--text-muted)] font-mono min-w-0">
+          <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] uppercase text-white/80 shrink-0">
             {language === "python" ? "Python 3.13" : "JSON"}
           </span>
-          {filename && <span className="text-white/70">{filename}</span>}
-          <span>· {lineCount} 行 · {value.length} 字符</span>
+          {filename && <span className="text-white/70 truncate">{filename}</span>}
+          <span className="shrink-0">· {lineCount} 行 · {value.length} 字符</span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={handleCopy}
@@ -185,6 +185,7 @@ interface CodeViewerProps {
   language?: "python" | "json" | "text"
   filename?: string
   maxHeight?: string
+  defaultWrap?: boolean
   className?: string
 }
 
@@ -193,9 +194,24 @@ export function CodeViewer({
   language = "python",
   filename,
   maxHeight = "400px",
+  defaultWrap,
   className,
 }: CodeViewerProps) {
   const [copied, setCopied] = useState(false)
+  const shouldAutoWrap =
+    defaultWrap !== undefined
+      ? defaultWrap
+      : language === "text" || Boolean(filename && /\.(md|txt|log)$/i.test(filename))
+  const [wrapLines, setWrapLines] = useState(shouldAutoWrap)
+
+  useEffect(() => {
+    setWrapLines(
+      defaultWrap !== undefined
+        ? defaultWrap
+        : language === "text" || Boolean(filename && /\.(md|txt|log)$/i.test(filename))
+    )
+  }, [defaultWrap, language, filename])
+
   const lines = (code || "").split("\n")
 
   const handleCopy = async () => {
@@ -225,15 +241,33 @@ export function CodeViewer({
         className
       )}
     >
-      <div className="flex items-center justify-between px-3 py-2 bg-white/[0.03] border-b border-white/[0.07] text-xs">
-        <div className="flex items-center gap-2 text-[var(--text-muted)] font-mono">
-          <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] uppercase text-white/80">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-white/[0.03] border-b border-white/[0.07] text-xs">
+        <div className="flex items-center gap-2 text-[var(--text-muted)] font-mono min-w-0">
+          <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] uppercase text-white/80 shrink-0">
             {language}
           </span>
-          {filename && <span className="text-white/80">{filename}</span>}
-          <span>· {lines.length} 行</span>
+          {filename && (
+            <span className="text-white/85 truncate" title={filename}>
+              {filename}
+            </span>
+          )}
+          <span className="shrink-0">· {lines.length} 行</span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setWrapLines((v) => !v)}
+            className={cn(
+              "px-2 py-1 rounded flex items-center gap-1 transition-colors",
+              wrapLines
+                ? "bg-white/12 text-white"
+                : "hover:bg-white/10 text-[var(--text-tertiary)] hover:text-white"
+            )}
+            title={wrapLines ? "当前为自动换行，点击切换为横向滚动" : "当前为单行滚动，点击切换为自动换行"}
+          >
+            <WrapText className="w-3.5 h-3.5" />
+            <span>{wrapLines ? "自动换行" : "横向滚动"}</span>
+          </button>
           <button
             type="button"
             onClick={handleCopy}
@@ -258,10 +292,17 @@ export function CodeViewer({
       <div className="overflow-auto font-mono text-xs leading-6 py-2.5" style={{ maxHeight }}>
         {lines.map((line, idx) => (
           <div key={idx} className="flex px-3 hover:bg-white/[0.03]">
-            <span className="w-9 shrink-0 pr-3 text-right select-none text-white/25 tabular-nums">
+            <span className="w-10 shrink-0 pr-3 text-right select-none text-white/25 tabular-nums">
               {idx + 1}
             </span>
-            <span className="text-emerald-100 whitespace-pre">{line || " "}</span>
+            <span
+              className={cn(
+                "text-emerald-100 flex-1 min-w-0",
+                wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre"
+              )}
+            >
+              {line || " "}
+            </span>
           </div>
         ))}
       </div>

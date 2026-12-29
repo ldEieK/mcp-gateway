@@ -850,7 +850,7 @@ pub async fn spawn_skill_deps_install_task(
 ) -> AppResult<crate::domain::BackgroundTask> {
     let skill_id = validate_skill_id(skill_id)?;
     let row = sqlx::query(
-        "SELECT name, version, env_strategy, has_python_scripts FROM skills WHERE skill_id = ?",
+        "SELECT name, version, env_strategy, has_python_scripts, deps_status FROM skills WHERE skill_id = ?",
     )
     .bind(&skill_id)
     .fetch_optional(&state.storage.pool)
@@ -860,18 +860,92 @@ pub async fn spawn_skill_deps_install_task(
     let name: String = row.try_get("name")?;
     let version: String = row.try_get("version")?;
     let saved_strategy: String = row.try_get("env_strategy")?;
+    let has_py: i64 = row.try_get("has_python_scripts")?;
+    let current_status: String = row.try_get("deps_status")?;
+
+    if has_py == 0 {
+        return Err(AppError::BadRequest(format!(
+            "技能 `{skill_id}` 不包含 Python 脚本，无需安装依赖"
+        )));
+    }
+
+    let running_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1) FROM background_tasks WHERE task_type = 'python_deps_install' AND target_id = ? AND status IN ('queued', 'running')",
+    )
+    .bind(&skill_id)
+    .fetch_one(&state.storage.pool)
+    .await?;
+
+    if current_status == "installing" && running_count > 0 {
+        return Err(AppError::Conflict(format!(
+            "技能 `{skill_id}` 的依赖安装任务正在执行中，请勿重复触发"
+        )));
+    }
+
     let chosen_strategy = force_strategy
         .filter(|s| s == "shared" || s == "isolated")
         .unwrap_or(saved_strategy);
 
-    if chosen_strategy == "shared" || chosen_strategy == "isolated" {
-        sqlx::query("UPDATE skills SET env_strategy = ?, deps_status = 'installing', updated_at = ? WHERE skill_id = ?")
-            .bind(&chosen_strategy)
-            .bind(Utc::now().to_rfc3339())
-            .bind(&skill_id)
-            .execute(&state.storage.pool)
-            .await?;
+    let skill_dir = state.config.skills_dir().join(&skill_id);
+    let report = analyze_skill_dependencies(state, &skill_id, &version, &skill_dir, &chosen_strategy)
+        .await
+        .map_err(AppError::Internal)?;
+
+    if !report.has_python_scripts {
+        update_skill_deps_record(state, &skill_id, "not_applicable", &report)
+            .await
+            .map_err(AppError::Internal)?;
+        return Err(AppError::BadRequest(format!(
+            "技能 `{skill_id}` 不包含可执行 Python 脚本，无需安装依赖"
+        )));
     }
+
+    if report.target_env == "shared" && report.conflict_count > 0 {
+        update_skill_deps_record(state, &skill_id, "conflict", &report)
+            .await
+            .map_err(AppError::Internal)?;
+        return Err(AppError::Conflict(
+            "检测到与共享环境存在版本约束冲突，请将该技能切换为独立虚拟环境 (isolated) 后再安装".to_string(),
+        ));
+    }
+
+    let venv_dir = if report.target_env == "isolated" {
+        resolve_skill_venv_dir(state, &skill_id, &version)
+    } else {
+        state.config.shared_env_dir()
+    };
+    let venv_py = venv_python_path(&venv_dir);
+    let has_pending_pkgs =
+        report.missing_count > 0 || (report.target_env == "isolated" && report.conflict_count > 0);
+    let venv_ready = report.items.is_empty() || venv_has_pip(&venv_py).await;
+
+    if !has_pending_pkgs && venv_ready {
+        if chosen_strategy == "shared" || chosen_strategy == "isolated" {
+            sqlx::query("UPDATE skills SET env_strategy = ?, updated_at = ? WHERE skill_id = ?")
+                .bind(&chosen_strategy)
+                .bind(Utc::now().to_rfc3339())
+                .bind(&skill_id)
+                .execute(&state.storage.pool)
+                .await?;
+        }
+        update_skill_deps_record(state, &skill_id, "satisfied", &report)
+            .await
+            .map_err(AppError::Internal)?;
+        return Err(AppError::BadRequest(format!(
+            "技能 `{skill_id}` 的所有 Python 3 依赖均已就绪，无需重复执行安装"
+        )));
+    }
+
+    sqlx::query("UPDATE skills SET env_strategy = ?, deps_status = 'installing', updated_at = ? WHERE skill_id = ?")
+        .bind(if chosen_strategy == "shared" || chosen_strategy == "isolated" {
+            &chosen_strategy
+        } else {
+            "inherit"
+        })
+        .bind(Utc::now().to_rfc3339())
+        .bind(&skill_id)
+        .execute(&state.storage.pool)
+        .await?;
 
     let task = tasks::create_task(
         state,

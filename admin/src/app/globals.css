@@ -96,6 +96,7 @@
 
   html {
     color-scheme: dark;
+    overflow-y: scroll;
     scrollbar-gutter: stable;
   }
 
@@ -110,6 +111,15 @@
     background-attachment: fixed;
     min-height: 100vh;
     transition: background-color 0.25s ease;
+  }
+
+  /* 防止 Radix Select / DropdownMenu / Dialog 的 react-remove-scroll 与 html 固定滚动槽叠加导致整页左右跳动 */
+  html body[data-scroll-locked] {
+    margin-right: 0 !important;
+    margin-left: 0 !important;
+    padding-right: 0 !important;
+    padding-left: 0 !important;
+    --removed-body-scroll-bar-size: 0px !important;
   }
 
   code,
@@ -242,11 +252,10 @@
   color: #ffffff;
   border: none;
   box-shadow: 0 2px 10px rgba(var(--theme-primary-rgb), 0.22);
-  transition: transform 0.2s ease, filter 0.2s ease, box-shadow 0.2s ease;
+  transition: filter 0.2s ease, box-shadow 0.2s ease;
 }
 
 .btn-primary:hover {
-  transform: translateY(-1px);
   filter: brightness(1.06);
   box-shadow: 0 6px 18px rgba(var(--theme-primary-rgb), 0.34);
   color: #ffffff;

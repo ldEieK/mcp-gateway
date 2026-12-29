@@ -152,6 +152,8 @@ pub async fn finish_task_succeeded(
              stage = 'completed',
              stage_message = ?,
              current_item = '',
+             cancellable = 0,
+             retryable = 0,
              logs_text = logs_text || ?,
              updated_at = ?,
              finished_at = ?
@@ -185,6 +187,7 @@ pub async fn finish_task_failed(
              stage = 'failed',
              stage_message = ?,
              error_detail = ?,
+             cancellable = 0,
              logs_text = logs_text || ?,
              updated_at = ?,
              finished_at = ?
@@ -216,6 +219,7 @@ pub async fn cancel_task(state: &AppState, task_id: &str) -> Result<Option<Backg
          SET status = 'cancelled',
              stage = 'cancelled',
              stage_message = '任务已被用户取消',
+             cancellable = 0,
              logs_text = logs_text || ?,
              updated_at = ?,
              finished_at = ?

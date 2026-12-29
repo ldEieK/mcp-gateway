@@ -260,13 +260,13 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
           </Link>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* 全局持续性任务状态胶囊 */}
+            {/* 全局持续性任务状态胶囊：固定最小宽度防止状态文字变化引起相邻按钮偏移 */}
             <Button
               variant="glass"
               size="sm"
               onClick={() => setTaskDrawerOpen(true)}
               className={cn(
-                "gap-1.5 rounded-full px-3 h-9 shrink-0",
+                "gap-1.5 rounded-full px-3 h-9 sm:min-w-[96px] justify-center shrink-0",
                 runningTasksCount > 0 &&
                   "border-[rgba(var(--theme-primary-rgb),0.55)] bg-[rgba(var(--theme-primary-rgb),0.14)]"
               )}
@@ -283,17 +283,17 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
             </Button>
 
             {mounted ? (
-              <DropdownMenu>
+              <DropdownMenu modal={false}>
                 <DropdownMenuTrigger asChild id="header-theme-preset-trigger">
                   <Button
                     variant="glass"
                     size="sm"
-                    className="gap-1.5 rounded-full px-3 h-9 shrink-0"
+                    className="gap-1.5 rounded-full px-3 h-9 sm:min-w-[100px] justify-center shrink-0"
                     title="切换主题预设"
                   >
                     <Palette className="w-3.5 h-3.5 text-theme shrink-0" />
                     <span className="hidden sm:inline text-xs font-medium">
-                      {currentPresetMeta ? currentPresetMeta.name : "主题"}
+                      {currentPresetMeta ? currentPresetMeta.name : "曜石暖金"}
                     </span>
                   </Button>
                 </DropdownMenuTrigger>
@@ -369,9 +369,13 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (
-              <Button variant="glass" size="sm" className="gap-1.5 rounded-full px-3 h-9 shrink-0">
+              <Button
+                variant="glass"
+                size="sm"
+                className="gap-1.5 rounded-full px-3 h-9 sm:min-w-[100px] justify-center shrink-0"
+              >
                 <Palette className="w-3.5 h-3.5 text-theme shrink-0" />
-                <span className="hidden sm:inline text-xs font-medium">主题</span>
+                <span className="hidden sm:inline text-xs font-medium">曜石暖金</span>
               </Button>
             )}
 
@@ -682,7 +686,7 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
                         code={t.logs_text || "暂无输出日志"}
                         language="text"
                         filename={`${t.id}.log`}
-                        maxHeight="220px"
+                        maxHeight="240px"
                       />
                       <div className="flex justify-end gap-2">
                         {(t.status === "running" || t.status === "queued") && t.cancellable && (

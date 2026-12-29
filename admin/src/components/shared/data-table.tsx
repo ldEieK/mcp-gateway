@@ -27,41 +27,50 @@ export function DataTable<T extends { id: number | string }>({
   onRowClick,
   emptyText = "暂无数据",
   loading = false,
-  loadingText = "正在加载列表数据...",
+  loadingText = "正在同步列表数据...",
   fixedLayout = true,
 }: DataTableProps<T>) {
   const actionsColumn = columns.find((c) => c.key === "actions")
   const dataColumns = columns.filter((c) => c.key !== "actions")
 
-  if (loading && data.length === 0) {
-    return (
-      <div className="glass-table rounded-xl py-16 px-4 flex flex-col items-center justify-center gap-3 text-center">
-        <div className="relative w-10 h-10 rounded-full bg-[rgba(var(--theme-primary-rgb),0.12)] border border-[rgba(var(--theme-primary-rgb),0.26)] flex items-center justify-center">
-          <Loader2 className="w-5 h-5 text-theme animate-spin" />
+  const loadingOverlay = loading ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="absolute inset-0 z-20 rounded-xl bg-black/25 backdrop-blur-[1.5px] flex items-center justify-center pointer-events-auto transition-opacity duration-150"
+    >
+      <div className="mc-surface-modal px-5 py-3 rounded-2xl bg-[#11131a]/92 border border-white/15 shadow-2xl flex items-center gap-3">
+        <div className="w-7 h-7 rounded-full bg-[rgba(var(--theme-primary-rgb),0.16)] border border-[rgba(var(--theme-primary-rgb),0.34)] flex items-center justify-center shrink-0">
+          <Loader2 className="w-4 h-4 text-theme animate-spin" />
         </div>
-        <span className="text-xs sm:text-sm text-[var(--text-tertiary)]">{loadingText}</span>
+        <span className="text-xs sm:text-sm font-medium text-white whitespace-nowrap">
+          {loadingText}
+        </span>
       </div>
-    )
-  }
+    </div>
+  ) : null
 
   if (data.length === 0) {
     return (
-      <div className="glass-table rounded-xl py-12 px-4 text-center text-sm text-[var(--text-muted)]">
-        {emptyText}
+      <div className="relative glass-table rounded-xl h-[204px] px-5 flex items-center justify-center text-center overflow-hidden">
+        <span
+          className={cn(
+            "text-sm text-[var(--text-muted)] max-w-lg leading-relaxed transition-opacity duration-150",
+            loading && "opacity-30"
+          )}
+        >
+          {emptyText}
+        </span>
+        {loadingOverlay}
       </div>
     )
   }
 
   return (
     <div className="relative">
-      {loading && (
-        <div className="absolute right-3 top-2.5 z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15 text-[11px] text-[var(--text-secondary)] pointer-events-none">
-          <Loader2 className="w-3.5 h-3.5 text-theme animate-spin" />
-          <span>刷新中...</span>
-        </div>
-      )}
+      {loadingOverlay}
 
-      <div className={cn("hidden md:block glass-table rounded-xl overflow-x-auto transition-opacity duration-150", loading && "opacity-75")}>
+      <div className="hidden md:block glass-table rounded-xl overflow-x-auto">
         <table className={cn("w-full", fixedLayout ? "table-fixed" : "table-auto")}>
           <thead>
             <tr>
@@ -111,7 +120,7 @@ export function DataTable<T extends { id: number | string }>({
         </table>
       </div>
 
-      <div className={cn("md:hidden space-y-3 transition-opacity duration-150", loading && "opacity-75")}>
+      <div className="md:hidden space-y-3">
         {data.map((item, rowIndex) => (
           <div
             key={item.id}

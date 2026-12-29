@@ -25,17 +25,40 @@ import {
   FolderOpen,
   GitBranch,
   Download,
+  DownloadCloud,
   RefreshCw,
   Trash2,
   Eye,
   CheckCircle2,
   Globe,
   Terminal,
+  Loader2,
+  FileCode2,
+  FileText,
 } from "lucide-react"
+
+function needsDepsInstall(s: SkillRecord): boolean {
+  if (!s.has_python_scripts) return false
+  if (s.deps_status === "installing" || s.deps_status === "not_applicable") return false
+  return (
+    s.deps_status === "missing" ||
+    s.deps_status === "conflict" ||
+    s.deps_status === "failed" ||
+    s.deps_report.missing_count > 0 ||
+    s.deps_report.conflict_count > 0
+  )
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
 
 export default function SkillsPage() {
   const [skills, setSkills] = useState<SkillRecord[]>([])
   const [loading, setLoading] = useState(true)
+  const [installingId, setInstallingId] = useState<string | null>(null)
   const [search, setSearch] = useState("")
   const [sourceFilter, setSourceFilter] = useState("全部来源")
   const [notice, setNotice] = useState<string | null>(null)
@@ -73,6 +96,9 @@ export default function SkillsPage() {
     try {
       const list = await adminApi.listSkills()
       setSkills(list)
+      setActiveSkill((prev) =>
+        prev ? list.find((item) => item.skill_id === prev.skill_id) || prev : null
+      )
     } catch (e) {
       setNotice(`加载技能库失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -110,6 +136,26 @@ export default function SkillsPage() {
       setSelectedFileContent(res.content)
     } catch (e) {
       setSelectedFileContent(`读取文件失败: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const handleInstallDeps = async (sk: SkillRecord) => {
+    if (!needsDepsInstall(sk) || installingId === sk.skill_id) return
+    setInstallingId(sk.skill_id)
+    try {
+      const task = await adminApi.installSkillDeps(
+        sk.skill_id,
+        sk.deps_report.recommend_isolated ? "isolated" : undefined
+      )
+      setNotice(`已启动可见依赖安装任务 (${task.id})`)
+      window.dispatchEvent(new CustomEvent("mcp-gateway:open-tasks"))
+      await load()
+      setTimeout(load, 2400)
+    } catch (e) {
+      setNotice(`创建安装任务失败：${e instanceof Error ? e.message : String(e)}`)
+      await load()
+    } finally {
+      setInstallingId(null)
     }
   }
 
@@ -215,6 +261,12 @@ export default function SkillsPage() {
     return matchQ && matchS
   })
 
+  const viewerLanguage: "python" | "json" | "text" = selectedFilePath.endsWith(".py")
+    ? "python"
+    : selectedFilePath.endsWith(".json")
+      ? "json"
+      : "text"
+
   return (
     <div className="pb-8">
       <div className="px-4 sm:px-6 mt-6">
@@ -265,7 +317,7 @@ export default function SkillsPage() {
         >
           <DataTable
             loading={loading}
-            loadingText="正在加载 Agent Skills 技能库..."
+            loadingText="正在同步 Agent Skills 技能库..."
             emptyText="技能库为空，支持从本地文件夹、SKILL.md / ZIP 归档或 GitHub 仓库导入标准 Agent Skills"
             data={filtered.map((s) => ({ ...s, id: s.skill_id }))}
             onRowClick={openSkillDetail}
@@ -309,35 +361,49 @@ export default function SkillsPage() {
                 key: "status",
                 header: "校验 / Python 依赖 / 权限",
                 className: "w-[26%]",
-                render: (s) => (
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span
-                      className={`text-[11px] px-2 py-0.5 rounded-full ${
-                        s.validation_status === "valid"
-                          ? "bg-emerald-500/20 text-emerald-300"
-                          : s.validation_status === "warning"
-                            ? "bg-amber-500/20 text-amber-300"
-                            : "bg-red-500/20 text-red-300"
-                      }`}
-                    >
-                      校验:{s.validation_status}
-                    </span>
-                    <span
-                      className={`text-[11px] px-2 py-0.5 rounded-full ${
-                        s.deps_status === "satisfied" || s.deps_status === "not_applicable"
-                          ? "bg-white/10 text-white/75"
-                          : s.deps_status === "conflict" || s.deps_status === "failed"
-                            ? "bg-red-500/20 text-red-300"
-                            : "bg-amber-500/20 text-amber-300"
-                      }`}
-                    >
-                      Py:{s.deps_status}
-                    </span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">
-                      {s.visibility}
-                    </span>
-                  </div>
-                ),
+                render: (s) => {
+                  const pyLabel = !s.has_python_scripts
+                    ? "无 Py 脚本"
+                    : s.deps_status === "installing"
+                      ? "Py 安装中"
+                      : needsDepsInstall(s)
+                        ? s.deps_status === "conflict"
+                          ? "Py 依赖冲突"
+                          : s.deps_status === "failed"
+                            ? "Py 安装失败"
+                            : `Py 缺依赖 (${s.deps_report.missing_count || 1})`
+                        : "Py 依赖就绪"
+                  const pyClass = !s.has_python_scripts
+                    ? "bg-white/10 text-white/65"
+                    : s.deps_status === "installing"
+                      ? "bg-sky-500/20 text-sky-300"
+                      : needsDepsInstall(s)
+                        ? s.deps_status === "conflict" || s.deps_status === "failed"
+                          ? "bg-red-500/20 text-red-300"
+                          : "bg-amber-500/20 text-amber-300"
+                        : "bg-emerald-500/20 text-emerald-300"
+                  return (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`text-[11px] px-2 py-0.5 rounded-full ${
+                          s.validation_status === "valid"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : s.validation_status === "warning"
+                              ? "bg-amber-500/20 text-amber-300"
+                              : "bg-red-500/20 text-red-300"
+                        }`}
+                      >
+                        校验:{s.validation_status}
+                      </span>
+                      <span className={`text-[11px] px-2 py-0.5 rounded-full ${pyClass}`}>
+                        {pyLabel}
+                      </span>
+                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">
+                        {s.visibility}
+                      </span>
+                    </div>
+                  )
+                },
               },
               {
                 key: "size",
@@ -399,11 +465,10 @@ export default function SkillsPage() {
         </PageLayout>
       </div>
 
-      {/* 多标签技能导入弹窗：固定高度 height="lg"，切换标签页不跳动 */}
+      {/* 多标签技能导入弹窗：禁止点击遮罩关闭防止丢失参数；固定高度 height="lg"，切换标签页不跳动 */}
       <GlassModal
         isOpen={importOpen}
         onClose={() => setImportOpen(false)}
-        closeOnBackdrop
         title="导入 Agent Skills 标准技能包"
         subtitle="保留原始 SKILL.md、scripts/、references/、assets/ 目录结构；导入时自动执行规范校验与 Python 3 静态依赖检测，绝不自动运行脚本"
         size="3xl"
@@ -579,7 +644,7 @@ export default function SkillsPage() {
         </div>
       </GlassModal>
 
-      {/* 技能详情抽屉：目录树查看器 + 规范校验报告 + 依赖概览 + 版本历史 */}
+      {/* 技能详情抽屉：2/3 屏幕宽幅展开 (66vw)，文件树与源码区自适应全高展示 */}
       <GlassDrawer
         isOpen={Boolean(activeSkill)}
         onClose={() => setActiveSkill(null)}
@@ -630,7 +695,7 @@ export default function SkillsPage() {
         {activeSkill && (
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 {(
                   [
                     { id: "files", label: `目录树与文件 (${activeSkill.file_count})` },
@@ -654,7 +719,7 @@ export default function SkillsPage() {
                 ))}
               </div>
 
-              <div className="w-44">
+              <div className="w-48">
                 <GlassSelect
                   value={activeSkill.visibility}
                   onValueChange={async (v) => {
@@ -675,34 +740,45 @@ export default function SkillsPage() {
             </div>
 
             {drawerTab === "files" && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <div className="lg:col-span-4 p-3 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1 max-h-[420px] overflow-y-auto">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-3 p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1 max-h-[calc(100dvh-252px)] min-h-[420px] overflow-y-auto">
                   {files
                     .filter((f) => !f.is_dir)
-                    .map((f) => (
-                      <button
-                        key={f.path}
-                        type="button"
-                        onClick={() => handleSelectFile(f.path)}
-                        className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-mono flex items-center justify-between gap-2 ${
-                          selectedFilePath === f.path
-                            ? "bg-[rgba(var(--theme-primary-rgb),0.18)] text-white"
-                            : "text-[var(--text-tertiary)] hover:bg-white/[0.05] hover:text-white"
-                        }`}
-                      >
-                        <span className="truncate">{f.path}</span>
-                        <span className="text-[10px] text-[var(--text-muted)] shrink-0">
-                          {f.size_bytes}B
-                        </span>
-                      </button>
-                    ))}
+                    .map((f) => {
+                      const isCode = f.path.endsWith(".py") || f.path.endsWith(".json") || f.path.endsWith(".sh")
+                      return (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => handleSelectFile(f.path)}
+                          title={f.path}
+                          className={`w-full text-left px-2.5 py-2 rounded-lg text-xs font-mono flex items-center justify-between gap-2 transition-colors ${
+                            selectedFilePath === f.path
+                              ? "bg-[rgba(var(--theme-primary-rgb),0.2)] border border-[rgba(var(--theme-primary-rgb),0.36)] text-white"
+                              : "border border-transparent text-[var(--text-tertiary)] hover:bg-white/[0.05] hover:text-white"
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            {isCode ? (
+                              <FileCode2 className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                            ) : (
+                              <FileText className="w-3.5 h-3.5 text-white/55 shrink-0" />
+                            )}
+                            <span className="break-all leading-snug">{f.path}</span>
+                          </span>
+                          <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                            {formatFileSize(f.size_bytes)}
+                          </span>
+                        </button>
+                      )
+                    })}
                 </div>
-                <div className="lg:col-span-8">
+                <div className="lg:col-span-9 min-w-0">
                   <CodeViewer
                     code={selectedFileContent}
-                    language={selectedFilePath.endsWith(".py") ? "python" : "text"}
+                    language={viewerLanguage}
                     filename={selectedFilePath}
-                    maxHeight="420px"
+                    maxHeight="calc(100dvh - 292px)"
                   />
                 </div>
               </div>
@@ -713,17 +789,56 @@ export default function SkillsPage() {
                 code={JSON.stringify(activeSkill.validation_report, null, 2)}
                 language="json"
                 filename="validation_report.json"
-                maxHeight="420px"
+                maxHeight="calc(100dvh - 292px)"
               />
             )}
 
             {drawerTab === "deps" && (
-              <CodeViewer
-                code={JSON.stringify(activeSkill.deps_report, null, 2)}
-                language="json"
-                filename="python_dependency_report.json"
-                maxHeight="420px"
-              />
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3 text-xs">
+                  {!activeSkill.has_python_scripts ? (
+                    <span className="text-[var(--text-tertiary)]">
+                      该技能不包含 Python 3 脚本，无需创建虚拟环境或安装第三方依赖。
+                    </span>
+                  ) : activeSkill.deps_status === "installing" ||
+                    installingId === activeSkill.skill_id ? (
+                    <span className="inline-flex items-center gap-2 text-sky-300 font-medium">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      后台正在执行 Python 依赖安装任务...
+                    </span>
+                  ) : needsDepsInstall(activeSkill) ? (
+                    <>
+                      <span className="text-amber-200">
+                        检测到 {activeSkill.deps_report.missing_count} 项缺失依赖
+                        {activeSkill.deps_report.conflict_count > 0
+                          ? `、${activeSkill.deps_report.conflict_count} 项冲突约束`
+                          : ""}
+                        ，可触发可见后台安装任务。
+                      </span>
+                      <GlassButton
+                        size="sm"
+                        variant="primary"
+                        onClick={() => handleInstallDeps(activeSkill)}
+                      >
+                        <DownloadCloud className="w-3.5 h-3.5" />
+                        {activeSkill.deps_status === "failed" ? "重试安装缺失依赖" : "安装缺失依赖"}
+                      </GlassButton>
+                    </>
+                  ) : (
+                    <span className="inline-flex items-center gap-2 text-emerald-300 font-medium">
+                      <CheckCircle2 className="w-4 h-4" />
+                      所有 Python 3 依赖均已安装并校验就绪，无需重复执行准备依赖。
+                    </span>
+                  )}
+                </div>
+
+                <CodeViewer
+                  code={JSON.stringify(activeSkill.deps_report, null, 2)}
+                  language="json"
+                  filename="python_dependency_report.json"
+                  maxHeight="calc(100dvh - 356px)"
+                />
+              </div>
             )}
 
             {drawerTab === "versions" && (
@@ -756,7 +871,6 @@ export default function SkillsPage() {
       <GlassModal
         isOpen={Boolean(diffPreview)}
         onClose={() => setDiffPreview(null)}
-        closeOnBackdrop
         title={`GitHub 上游变更对比 · ${diffPreview?.skill_id || ""}`}
         subtitle={
           diffPreview
@@ -826,7 +940,6 @@ export default function SkillsPage() {
       <GlassModal
         isOpen={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
-        closeOnBackdrop
         title={`确认删除技能 · ${deleteTarget?.skill_id || ""}`}
         size="md"
         footer={

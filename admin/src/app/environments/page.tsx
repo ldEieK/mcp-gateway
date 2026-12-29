@@ -26,12 +26,29 @@ import {
   Trash2,
   Layers,
   RefreshCw,
+  Loader2,
 } from "lucide-react"
+
+function needsDepsInstall(s: SkillRecord): boolean {
+  if (!s.has_python_scripts) return false
+  if (s.deps_status === "installing" || s.deps_status === "not_applicable") return false
+  if (
+    s.deps_status === "missing" ||
+    s.deps_status === "conflict" ||
+    s.deps_status === "failed" ||
+    s.deps_report.missing_count > 0 ||
+    s.deps_report.conflict_count > 0
+  ) {
+    return true
+  }
+  return false
+}
 
 export default function EnvironmentsPage() {
   const [overview, setOverview] = useState<PythonRuntimeOverview | null>(null)
   const [skills, setSkills] = useState<SkillRecord[]>([])
   const [loading, setLoading] = useState(true)
+  const [installingId, setInstallingId] = useState<string | null>(null)
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState("全部技能")
   const [notice, setNotice] = useState<string | null>(null)
@@ -59,6 +76,9 @@ export default function EnvironmentsPage() {
       ])
       setOverview(ov)
       setSkills(skList)
+      setActiveSkill((prev) =>
+        prev ? skList.find((item) => item.skill_id === prev.skill_id) || prev : null
+      )
     } catch (e) {
       setNotice(`加载 Python 环境失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -78,13 +98,19 @@ export default function EnvironmentsPage() {
   }
 
   const handleInstallDeps = async (sk: SkillRecord, strategy?: string) => {
+    if (!needsDepsInstall(sk) || installingId === sk.skill_id) return
+    setInstallingId(sk.skill_id)
     try {
       const task = await adminApi.installSkillDeps(sk.skill_id, strategy)
       setNotice(`已启动可见依赖安装任务 (${task.id})`)
       window.dispatchEvent(new CustomEvent("mcp-gateway:open-tasks"))
-      setTimeout(load, 2200)
+      await load()
+      setTimeout(load, 2400)
     } catch (e) {
       setNotice(`创建安装任务失败：${e instanceof Error ? e.message : String(e)}`)
+      await load()
+    } finally {
+      setInstallingId(null)
     }
   }
 
@@ -129,8 +155,7 @@ export default function EnvironmentsPage() {
     const matchF =
       statusFilter === "全部技能" ||
       (statusFilter === "含 Python 脚本" && s.has_python_scripts) ||
-      (statusFilter === "缺失/冲突依赖" &&
-        (s.deps_status === "missing" || s.deps_status === "conflict" || s.deps_status === "failed"))
+      (statusFilter === "缺失/冲突依赖" && needsDepsInstall(s))
     return matchQ && matchF
   })
 
@@ -158,11 +183,9 @@ export default function EnvironmentsPage() {
               icon: CheckCircle2,
             },
             {
-              title: "待处理依赖技能",
-              value: skills.filter(
-                (s) => s.deps_status === "missing" || s.deps_status === "conflict"
-              ).length,
-              subtitle: "无脚本技能不创建环境",
+              title: "待安装依赖技能",
+              value: skills.filter(needsDepsInstall).length,
+              subtitle: "已就绪技能自动锁定防重",
               icon: AlertTriangle,
             },
           ]}
@@ -189,7 +212,7 @@ export default function EnvironmentsPage() {
         >
           <DataTable
             loading={loading}
-            loadingText="正在探测 Python 3 运行环境与技能依赖..."
+            loadingText="正在同步 Python 3 运行环境与技能依赖..."
             emptyText="暂无技能记录"
             data={filtered.map((s) => ({ ...s, id: s.skill_id }))}
             onRowClick={openSkillEnvDrawer}
@@ -237,7 +260,7 @@ export default function EnvironmentsPage() {
               {
                 key: "summary",
                 header: "静态依赖检测摘要",
-                className: "w-[36%]",
+                className: "w-[34%]",
                 render: (s) => {
                   const rep = s.deps_report
                   if (!s.has_python_scripts) {
@@ -249,8 +272,14 @@ export default function EnvironmentsPage() {
                         <span className="text-[var(--text-tertiary)]">
                           标准库:{rep.stdlib_modules.length}
                         </span>
-                        <span className="text-emerald-300">已满足:{rep.satisfied_count}</span>
-                        <span className="text-amber-300">缺失:{rep.missing_count}</span>
+                        <span className="text-emerald-300">已就绪:{rep.satisfied_count}</span>
+                        <span
+                          className={
+                            rep.missing_count > 0 ? "text-amber-300 font-medium" : "text-[var(--text-muted)]"
+                          }
+                        >
+                          缺失:{rep.missing_count}
+                        </span>
                         {rep.conflict_count > 0 && (
                           <span className="text-red-300 font-medium">
                             冲突:{rep.conflict_count}
@@ -267,22 +296,49 @@ export default function EnvironmentsPage() {
               {
                 key: "actions",
                 header: "操作",
-                className: "w-[22%] text-right",
-                render: (s) =>
-                  s.has_python_scripts ? (
+                className: "w-[24%] text-right",
+                render: (s) => {
+                  if (!s.has_python_scripts) {
+                    return (
+                      <span className="text-xs text-[var(--text-muted)] select-none">无需依赖</span>
+                    )
+                  }
+                  const isInstalling =
+                    s.deps_status === "installing" || installingId === s.skill_id
+                  const canInstall = needsDepsInstall(s)
+                  return (
                     <div className="inline-flex items-center justify-end gap-1.5">
-                      <GlassButton
-                        size="sm"
-                        onClick={() =>
-                          handleInstallDeps(
-                            s,
-                            s.deps_report.recommend_isolated ? "isolated" : undefined
-                          )
-                        }
-                      >
-                        <DownloadCloud className="w-3.5 h-3.5" />
-                        {s.deps_report.recommend_isolated ? "隔离安装" : "准备依赖"}
-                      </GlassButton>
+                      {isInstalling ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 text-xs font-medium select-none">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          安装中...
+                        </span>
+                      ) : canInstall ? (
+                        <GlassButton
+                          size="sm"
+                          onClick={() =>
+                            handleInstallDeps(
+                              s,
+                              s.deps_report.recommend_isolated ? "isolated" : undefined
+                            )
+                          }
+                        >
+                          <DownloadCloud className="w-3.5 h-3.5" />
+                          {s.deps_status === "failed"
+                            ? "重试安装"
+                            : s.deps_report.recommend_isolated
+                              ? "隔离安装依赖"
+                              : `安装缺失 (${s.deps_report.missing_count || 1})`}
+                        </GlassButton>
+                      ) : (
+                        <span
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/12 border border-emerald-500/25 text-emerald-300 text-xs font-medium select-none"
+                          title="所有 Python 依赖均已安装并校验通过，无需重复执行"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          依赖已就绪
+                        </span>
+                      )}
                       <GlassButton
                         size="sm"
                         variant="primary"
@@ -291,7 +347,8 @@ export default function EnvironmentsPage() {
                         <Play className="w-3.5 h-3.5" /> 运行
                       </GlassButton>
                     </div>
-                  ) : null,
+                  )
+                },
               },
             ]}
           />
@@ -324,22 +381,41 @@ export default function EnvironmentsPage() {
               </div>
             )}
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <p className="text-xs font-semibold text-white">依赖分析清单</p>
                 {activeSkill.has_python_scripts && (
-                  <GlassButton
-                    size="sm"
-                    onClick={() => handleInstallDeps(activeSkill)}
-                  >
-                    <DownloadCloud className="w-3.5 h-3.5" /> 触发可见安装任务
-                  </GlassButton>
+                  activeSkill.deps_status === "installing" ||
+                  installingId === activeSkill.skill_id ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 text-xs font-medium">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      后台正在安装依赖...
+                    </span>
+                  ) : needsDepsInstall(activeSkill) ? (
+                    <GlassButton
+                      size="sm"
+                      onClick={() =>
+                        handleInstallDeps(
+                          activeSkill,
+                          activeSkill.deps_report.recommend_isolated ? "isolated" : undefined
+                        )
+                      }
+                    >
+                      <DownloadCloud className="w-3.5 h-3.5" />
+                      {activeSkill.deps_status === "failed" ? "重试安装缺失依赖" : "安装缺失依赖"}
+                    </GlassButton>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/25 text-emerald-300 text-xs font-medium select-none">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      所有依赖已安装就绪
+                    </span>
+                  )
                 )}
               </div>
               <CodeViewer
                 language="json"
                 filename="dependency_analysis.json"
-                maxHeight="210px"
+                maxHeight="260px"
                 code={JSON.stringify(activeSkill.deps_report, null, 2)}
               />
             </div>
@@ -347,7 +423,7 @@ export default function EnvironmentsPage() {
             {activeSkill.deps_report.script_files.length > 0 && (
               <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/[0.08] space-y-3.5">
                 <p className="text-xs font-semibold text-white">
-                  显式脚本执行入口（导入或浏览技能绝不会自动运行脚本）
+                  显式脚本执行入口（点击即直接受控执行，无需二次弹窗确认）
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -368,7 +444,7 @@ export default function EnvironmentsPage() {
                       命令行参数（可选，空格分隔）
                     </label>
                     <GlassInput
-                      placeholder="例如：--text HelloGateway"
+                      placeholder="例如：--help"
                       value={argsInput}
                       onChange={(e) => setArgsInput(e.target.value)}
                     />
@@ -382,7 +458,7 @@ export default function EnvironmentsPage() {
                     disabled={runningScript}
                   >
                     <Play className="w-3.5 h-3.5" />
-                    {runningScript ? "执行中..." : "受控运行脚本"}
+                    {runningScript ? "执行中..." : "立即运行脚本"}
                   </GlassButton>
                 </div>
 
@@ -390,7 +466,7 @@ export default function EnvironmentsPage() {
                   <CodeViewer
                     language="text"
                     filename={`exit_${runResult.exit_code}_${runResult.duration_ms}ms.log`}
-                    maxHeight="220px"
+                    maxHeight="280px"
                     code={`# 环境: ${runResult.env_used}\n# 退出码: ${runResult.exit_code} · 耗时: ${runResult.duration_ms}ms\n\n[STDOUT]\n${runResult.stdout || "(empty)"}\n\n[STDERR]\n${runResult.stderr || "(empty)"}`}
                   />
                 )}
@@ -404,7 +480,6 @@ export default function EnvironmentsPage() {
       <GlassModal
         isOpen={Boolean(cleanupPreview)}
         onClose={() => setCleanupPreview(null)}
-        closeOnBackdrop
         title="孤立 Python 虚拟环境清理预检"
         size="lg"
         footer={

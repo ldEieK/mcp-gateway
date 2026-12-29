@@ -869,6 +869,9 @@ async fn api_retry_task(
     if matches!(prev.status.as_str(), "queued" | "running") {
         return Err(AppError::Conflict("任务仍在运行中，请勿重复提交".to_string()));
     }
+    if prev.status == "succeeded" {
+        return Err(AppError::BadRequest("该任务已成功执行完成，无需重复运行".to_string()));
+    }
 
     let new_task = match prev.task_type.as_str() {
         "backend_sync" => {

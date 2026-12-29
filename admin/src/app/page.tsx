@@ -17,8 +17,8 @@ import {
   Copy,
   Check,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
-  ArrowRight,
   Loader2,
   Plus,
 } from "lucide-react"
@@ -99,6 +99,11 @@ export default function DashboardPage() {
     { name: "待探测", value: unknownCount, color: "#94a3b8" },
   ].filter((d) => d.value > 0)
 
+  const defaultBaseOrigin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080"
+  const mcpEndpointText = gw?.mcp_endpoint || `${defaultBaseOrigin}/mcp`
+  const skillsEndpointText = gw?.skills_discovery_endpoint || `${defaultBaseOrigin}/api/public/skills`
+
   return (
     <div className="pb-8">
       <div className="px-4 sm:px-6 space-y-5 mt-6">
@@ -114,31 +119,35 @@ export default function DashboardPage() {
           </GlassCard>
         )}
 
-        {gw?.is_plain_http && (
-          <GlassCard className="p-4 border border-amber-500/35 bg-amber-500/[0.08] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 text-amber-200 text-xs sm:text-sm">
-              <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-amber-400" />
-              <div>
-                <span className="font-semibold text-amber-100">纯 HTTP 部署模式运行中：</span>
-                网关不强制要求 HTTPS，内网与受保护容器网络可直接使用；若跨公网暴露，建议在前端 Nginx / Cloudflare 终止 TLS 并为客户端开启访问凭证。
-              </div>
-            </div>
-            <GlassButton size="sm" className="shrink-0" onClick={() => router.push("/access")}>
-              配置访问凭证 <ArrowRight className="w-3.5 h-3.5" />
-            </GlassButton>
-          </GlassCard>
-        )}
-
-        {/* 对外统一协议入口速览条 */}
+        {/* 对外统一协议入口速览条（固定骨架高度，消除刷新后顶部穿插横幅引起的整页跳动） */}
         <GlassCard className="p-5">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 flex-wrap">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap min-h-[24px]">
                 <h2 className="text-base font-semibold text-white">统一对外协议入口</h2>
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-mono">
                   MCP {gw?.protocol_version || "2026-07-28"} Streamable HTTP
                 </span>
-                {gw?.legacy_compat && (
+                {!gw ? (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-[var(--text-muted)]">
+                    安全状态同步中
+                  </span>
+                ) : gw.is_plain_http ? (
+                  <Link
+                    href="/access"
+                    title="当前以纯 HTTP 模式运行（内网/容器网络可直接访问；跨公网暴露建议前置 Nginx/Cloudflare TLS 并启用客户端凭证）"
+                    className="inline-flex items-center gap-1 text-[11px] px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 hover:bg-amber-500/25 transition-colors"
+                  >
+                    <ShieldAlert className="w-3 h-3 shrink-0" />
+                    <span>HTTP 模式 · 配置访问凭证</span>
+                  </Link>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                    <ShieldCheck className="w-3 h-3 shrink-0" />
+                    <span>HTTPS / TLS 已启用</span>
+                  </span>
+                )}
+                {(gw ? gw.legacy_compat : true) && (
                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-[var(--text-tertiary)]">
                     旧版协议兼容层已启用
                   </span>
@@ -149,15 +158,13 @@ export default function DashboardPage() {
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs font-mono">
                 <span className="text-[var(--text-muted)]">MCP:</span>
-                <span className="text-sky-300">{gw?.mcp_endpoint || "http://127.0.0.1:8080/mcp"}</span>
+                <span className="text-sky-300">{mcpEndpointText}</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    copyEndpoint("mcp", gw?.mcp_endpoint || "http://127.0.0.1:8080/mcp")
-                  }
+                  onClick={() => copyEndpoint("mcp", mcpEndpointText)}
                   className="p-1 rounded hover:bg-white/10 text-white/70 hover:text-white"
                   title="复制 MCP 入口"
                 >
@@ -171,17 +178,10 @@ export default function DashboardPage() {
 
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs font-mono">
                 <span className="text-[var(--text-muted)]">Skills 索引:</span>
-                <span className="text-emerald-300">
-                  {gw?.skills_discovery_endpoint || "http://127.0.0.1:8080/api/public/skills"}
-                </span>
+                <span className="text-emerald-300">{skillsEndpointText}</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    copyEndpoint(
-                      "skills",
-                      gw?.skills_discovery_endpoint || "http://127.0.0.1:8080/api/public/skills"
-                    )
-                  }
+                  onClick={() => copyEndpoint("skills", skillsEndpointText)}
                   className="p-1 rounded hover:bg-white/10 text-white/70 hover:text-white"
                   title="复制 Agent Skills 开放索引地址"
                 >
@@ -205,7 +205,7 @@ export default function DashboardPage() {
             {
               title: "已接入 MCP 后端",
               value: st ? `${st.healthy_backends} / ${st.total_backends}` : "—",
-              change: st ? `${st.enabled_backends} 个已启用` : "正在加载...",
+              change: st ? `${st.enabled_backends} 个已启用` : "同步状态中",
               changeType: "positive",
               icon: Server,
             },
@@ -221,7 +221,7 @@ export default function DashboardPage() {
               value: st ? String(st.total_skills) : "—",
               change: st
                 ? `${st.public_skills} 个公开 · ${st.python_skills} 个含 Python 脚本`
-                : "正在加载...",
+                : "同步状态中",
               changeType: "positive",
               icon: Package,
             },
@@ -230,7 +230,7 @@ export default function DashboardPage() {
               value: st ? `${okRate}%` : "—",
               change: st
                 ? `${st.total_24h_calls} 次调用 · 均耗时 ${st.avg_latency_ms}ms`
-                : "正在加载...",
+                : "同步状态中",
               changeType: okRate >= 95 ? "positive" : "negative",
               icon: Activity,
             },
@@ -238,9 +238,9 @@ export default function DashboardPage() {
         />
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
-          {/* MCP 后端健康矩阵卡片 */}
+          {/* MCP 后端健康矩阵卡片：固定内部内容区高度 284px，加载/空态/有数据切换零跳动 */}
           <GlassCard className="p-5 flex flex-col">
-            <div className="flex items-start justify-between gap-3 mb-4">
+            <div className="flex items-start justify-between gap-3 mb-4 shrink-0">
               <div className="min-w-0">
                 <h3 className="text-base font-semibold text-white leading-snug">
                   MCP 后端健康矩阵
@@ -257,104 +257,106 @@ export default function DashboardPage() {
               </Link>
             </div>
 
-            {initialLoading ? (
-              <div className="flex-1 min-h-[236px] rounded-xl border border-white/[0.06] bg-white/[0.02] flex flex-col items-center justify-center gap-2.5">
-                <Loader2 className="w-6 h-6 text-theme animate-spin" />
-                <span className="text-xs text-[var(--text-tertiary)]">
-                  正在探测后端健康状态...
-                </span>
-              </div>
-            ) : backends.length === 0 ? (
-              <div className="flex-1 min-h-[236px] rounded-xl border border-dashed border-white/[0.12] bg-white/[0.025] px-5 py-7 flex flex-col items-center justify-center text-center">
-                <div className="w-11 h-11 rounded-2xl bg-[rgba(var(--theme-primary-rgb),0.14)] border border-[rgba(var(--theme-primary-rgb),0.28)] flex items-center justify-center mb-3">
-                  <Server className="w-5 h-5 text-theme" />
+            <div className="h-[284px] flex flex-col">
+              {initialLoading ? (
+                <div className="h-full rounded-xl border border-white/[0.06] bg-white/[0.02] flex flex-col items-center justify-center gap-2.5">
+                  <Loader2 className="w-6 h-6 text-theme animate-spin" />
+                  <span className="text-xs text-[var(--text-tertiary)]">
+                    正在探测后端健康状态...
+                  </span>
                 </div>
-                <p className="text-sm font-medium text-white/90">尚未注册下游 MCP 后端服务</p>
-                <p className="text-xs text-[var(--text-muted)] mt-1.5 mb-4 max-w-[232px] leading-relaxed">
-                  支持接入远程 Streamable HTTP 或本地 stdio 服务，自动完成工具发现与故障隔离
-                </p>
-                <GlassButton
-                  size="sm"
-                  variant="primary"
-                  onClick={() => router.push("/backends")}
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  添加首个 MCP 后端
-                </GlassButton>
-              </div>
-            ) : (
-              <div className="flex-1 flex flex-col justify-between">
-                <div>
-                  <div className="h-[184px] w-full">
-                    <DonutChart
-                      data={backendDistribution}
-                      centerValue={String(backends.length)}
-                      centerLabel="后端实例"
-                      valueSuffix=" 个后端"
-                    />
+              ) : backends.length === 0 ? (
+                <div className="h-full rounded-xl border border-dashed border-white/[0.12] bg-white/[0.025] px-5 py-6 flex flex-col items-center justify-center text-center">
+                  <div className="w-11 h-11 rounded-2xl bg-[rgba(var(--theme-primary-rgb),0.14)] border border-[rgba(var(--theme-primary-rgb),0.28)] flex items-center justify-center mb-3">
+                    <Server className="w-5 h-5 text-theme" />
                   </div>
-                  <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 mt-1 mb-3 text-[11px] text-[var(--text-tertiary)]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                      健康 {healthyCount}
-                    </span>
-                    {degradedCount > 0 && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-amber-400" />
-                        降级 {degradedCount}
-                      </span>
-                    )}
-                    {offlineCount > 0 && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-red-400" />
-                        离线 {offlineCount}
-                      </span>
-                    )}
-                    {unknownCount > 0 && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-slate-400" />
-                        待探测 {unknownCount}
-                      </span>
-                    )}
-                  </div>
+                  <p className="text-sm font-medium text-white/90">尚未注册下游 MCP 后端服务</p>
+                  <p className="text-xs text-[var(--text-muted)] mt-1.5 mb-4 max-w-[232px] leading-relaxed">
+                    支持接入远程 Streamable HTTP 或本地 stdio 服务，自动完成工具发现与故障隔离
+                  </p>
+                  <GlassButton
+                    size="sm"
+                    variant="primary"
+                    onClick={() => router.push("/backends")}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    添加首个 MCP 后端
+                  </GlassButton>
                 </div>
+              ) : (
+                <div className="h-full flex flex-col justify-between overflow-hidden">
+                  <div>
+                    <div className="h-[154px] w-full">
+                      <DonutChart
+                        data={backendDistribution}
+                        centerValue={String(backends.length)}
+                        centerLabel="后端实例"
+                        valueSuffix=" 个后端"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 mt-1 mb-2 text-[11px] text-[var(--text-tertiary)]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                        健康 {healthyCount}
+                      </span>
+                      {degradedCount > 0 && (
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-amber-400" />
+                          降级 {degradedCount}
+                        </span>
+                      )}
+                      {offlineCount > 0 && (
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-red-400" />
+                          离线 {offlineCount}
+                        </span>
+                      )}
+                      {unknownCount > 0 && (
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-slate-400" />
+                          待探测 {unknownCount}
+                        </span>
+                      )}
+                    </div>
+                  </div>
 
-                <div className="space-y-2 pt-3 border-t border-white/[0.08]">
-                  {backends.slice(0, 4).map((b) => (
-                    <div
-                      key={b.backend_id}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.025] border border-white/[0.05] text-xs"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            b.health_status === "healthy"
-                              ? "bg-emerald-400"
-                              : b.health_status === "offline"
-                                ? "bg-red-400"
-                                : b.health_status === "degraded"
-                                  ? "bg-amber-400"
-                                  : "bg-slate-400"
-                          }`}
-                        />
-                        <span className="font-mono text-white truncate">{b.backend_id}</span>
-                        <span className="text-[var(--text-muted)] truncate">
-                          ({b.display_name})
+                  <div className="space-y-1.5 pt-2.5 border-t border-white/[0.08] overflow-y-auto">
+                    {backends.slice(0, 3).map((b) => (
+                      <div
+                        key={b.backend_id}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.025] border border-white/[0.05] text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              b.health_status === "healthy"
+                                ? "bg-emerald-400"
+                                : b.health_status === "offline"
+                                  ? "bg-red-400"
+                                  : b.health_status === "degraded"
+                                    ? "bg-amber-400"
+                                    : "bg-slate-400"
+                            }`}
+                          />
+                          <span className="font-mono text-white truncate">{b.backend_id}</span>
+                          <span className="text-[var(--text-muted)] truncate">
+                            ({b.display_name})
+                          </span>
+                        </div>
+                        <span className="text-[var(--text-tertiary)] font-mono shrink-0">
+                          {b.tool_count} 工具
                         </span>
                       </div>
-                      <span className="text-[var(--text-tertiary)] font-mono shrink-0">
-                        {b.tool_count} 工具
-                      </span>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </GlassCard>
 
-          {/* 近期工具路由调用追踪（参数已自动脱敏） */}
+          {/* 近期工具路由调用追踪：固定内部高度 284px */}
           <GlassCard className="p-5 lg:col-span-2 flex flex-col">
-            <div className="flex items-start justify-between gap-3 mb-4">
+            <div className="flex items-start justify-between gap-3 mb-4 shrink-0">
               <div className="min-w-0">
                 <h3 className="text-base font-semibold text-white leading-snug">
                   近期 MCP 工具调用追踪
@@ -371,72 +373,74 @@ export default function DashboardPage() {
               </Link>
             </div>
 
-            {initialLoading ? (
-              <div className="flex-1 min-h-[236px] rounded-xl border border-white/[0.06] bg-white/[0.02] flex flex-col items-center justify-center gap-2.5">
-                <Loader2 className="w-6 h-6 text-theme animate-spin" />
-                <span className="text-xs text-[var(--text-tertiary)]">
-                  正在加载调用追踪记录...
-                </span>
-              </div>
-            ) : recentCalls.length === 0 ? (
-              <div className="flex-1 min-h-[236px] rounded-xl border border-dashed border-white/[0.1] bg-white/[0.02] flex items-center justify-center px-6 text-center text-xs text-[var(--text-muted)]">
-                暂无 MCP 工具调用记录，可通过 `/mcp` 客户端或「工具总览」发起调用测试
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full table-fixed text-xs">
-                  <thead>
-                    <tr className="text-[var(--text-tertiary)] border-b border-white/[0.08]">
-                      <th className="text-left py-2.5 pr-3 w-[34%]">网关工具名</th>
-                      <th className="text-left py-2.5 px-3 w-[18%]">目标后端</th>
-                      <th className="text-left py-2.5 px-3 w-[18%]">客户端</th>
-                      <th className="text-right py-2.5 px-3 w-[14%]">状态 / 延迟</th>
-                      <th className="text-right py-2.5 pl-3 w-[16%]">时间</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {recentCalls.slice(0, 8).map((c) => (
-                      <tr
-                        key={c.id}
-                        onClick={() => setViewingCall(c)}
-                        className="border-b border-white/[0.05] hover:bg-white/[0.04] cursor-pointer transition-colors"
-                      >
-                        <td className="py-2.5 pr-3 font-mono text-sky-300 truncate">
-                          {c.gateway_tool_name}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-white/80 truncate">
-                          {c.backend_id}
-                        </td>
-                        <td className="py-2.5 px-3 text-[var(--text-tertiary)] truncate">
-                          {c.client_name}
-                        </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[11px] ${
-                              c.status === "ok"
-                                ? "bg-emerald-500/20 text-emerald-300"
-                                : "bg-red-500/20 text-red-300"
-                            }`}
-                          >
-                            {c.status}
-                          </span>{" "}
-                          <span className="text-[var(--text-muted)] font-mono">
-                            {c.latency_ms}ms
-                          </span>
-                        </td>
-                        <td className="py-2.5 pl-3 text-right text-[var(--text-muted)] font-mono truncate">
-                          {c.created_at.slice(11, 19)}
-                        </td>
+            <div className="h-[284px] flex flex-col">
+              {initialLoading ? (
+                <div className="h-full rounded-xl border border-white/[0.06] bg-white/[0.02] flex flex-col items-center justify-center gap-2.5">
+                  <Loader2 className="w-6 h-6 text-theme animate-spin" />
+                  <span className="text-xs text-[var(--text-tertiary)]">
+                    正在加载调用追踪记录...
+                  </span>
+                </div>
+              ) : recentCalls.length === 0 ? (
+                <div className="h-full rounded-xl border border-dashed border-white/[0.1] bg-white/[0.02] flex items-center justify-center px-6 text-center text-xs text-[var(--text-muted)]">
+                  暂无 MCP 工具调用记录，可通过 `/mcp` 客户端或「工具总览」发起调用测试
+                </div>
+              ) : (
+                <div className="h-full overflow-auto">
+                  <table className="w-full table-fixed text-xs">
+                    <thead>
+                      <tr className="text-[var(--text-tertiary)] border-b border-white/[0.08]">
+                        <th className="text-left py-2.5 pr-3 w-[34%]">网关工具名</th>
+                        <th className="text-left py-2.5 px-3 w-[18%]">目标后端</th>
+                        <th className="text-left py-2.5 px-3 w-[18%]">客户端</th>
+                        <th className="text-right py-2.5 px-3 w-[14%]">状态 / 延迟</th>
+                        <th className="text-right py-2.5 pl-3 w-[16%]">时间</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    </thead>
+                    <tbody>
+                      {recentCalls.slice(0, 7).map((c) => (
+                        <tr
+                          key={c.id}
+                          onClick={() => setViewingCall(c)}
+                          className="border-b border-white/[0.05] hover:bg-white/[0.04] cursor-pointer transition-colors"
+                        >
+                          <td className="py-2.5 pr-3 font-mono text-sky-300 truncate">
+                            {c.gateway_tool_name}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-white/80 truncate">
+                            {c.backend_id}
+                          </td>
+                          <td className="py-2.5 px-3 text-[var(--text-tertiary)] truncate">
+                            {c.client_name}
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[11px] ${
+                                c.status === "ok"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "bg-red-500/20 text-red-300"
+                              }`}
+                            >
+                              {c.status}
+                            </span>{" "}
+                            <span className="text-[var(--text-muted)] font-mono">
+                              {c.latency_ms}ms
+                            </span>
+                          </td>
+                          <td className="py-2.5 pl-3 text-right text-[var(--text-muted)] font-mono truncate">
+                            {c.created_at.slice(11, 19)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </GlassCard>
         </div>
 
-        {/* 近期后台任务动态 */}
+        {/* 近期后台任务动态：固定最小高度防止加载前后卡片伸缩 */}
         <GlassCard className="p-5">
           <div className="flex items-center justify-between gap-3 mb-3">
             <div className="flex items-center gap-2 min-w-0">
@@ -450,36 +454,38 @@ export default function DashboardPage() {
               查看全部任务记录 →
             </Link>
           </div>
-          {initialLoading ? (
-            <div className="py-8 flex items-center justify-center gap-2.5 text-xs text-[var(--text-tertiary)]">
-              <Loader2 className="w-4 h-4 text-theme animate-spin" />
-              <span>正在加载后台任务动态...</span>
-            </div>
-          ) : recentTasks.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)] py-4">
-              暂无后台任务。执行后端工具同步、GitHub 技能拉取或 Python 依赖安装时将在此实时呈现进度。
-            </p>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {recentTasks.slice(0, 3).map((t) => (
-                <Link
-                  key={t.id}
-                  href={`/tasks?id=${encodeURIComponent(t.id)}`}
-                  className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] hover:border-[rgba(var(--theme-primary-rgb),0.4)] transition-colors space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-white truncate">
-                      {t.target_name || t.task_type}
-                    </span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-sky-300 shrink-0">
-                      {t.status}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[var(--text-muted)] truncate">{t.stage_message}</p>
-                </Link>
-              ))}
-            </div>
-          )}
+          <div className="min-h-[76px] flex flex-col justify-center">
+            {initialLoading ? (
+              <div className="flex items-center justify-center gap-2.5 text-xs text-[var(--text-tertiary)]">
+                <Loader2 className="w-4 h-4 text-theme animate-spin" />
+                <span>正在加载后台任务动态...</span>
+              </div>
+            ) : recentTasks.length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                暂无后台任务。执行后端工具同步、GitHub 技能拉取或 Python 依赖安装时将在此实时呈现进度。
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {recentTasks.slice(0, 3).map((t) => (
+                  <Link
+                    key={t.id}
+                    href={`/tasks?id=${encodeURIComponent(t.id)}`}
+                    className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] hover:border-[rgba(var(--theme-primary-rgb),0.4)] transition-colors space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-white truncate">
+                        {t.target_name || t.task_type}
+                      </span>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-sky-300 shrink-0">
+                        {t.status}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--text-muted)] truncate">{t.stage_message}</p>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
         </GlassCard>
       </div>
 
