@@ -46,6 +46,7 @@ import {
   EyeOff,
   Loader2,
   AlertTriangle,
+  Power,
 } from "lucide-react"
 
 const DEFAULT_GW: GatewaySettings = {
@@ -110,6 +111,8 @@ export default function SettingsPage() {
   const [showPasswords, setShowPasswords] = useState(false)
   const [savingPassword, setSavingPassword] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [restartConfirmOpen, setRestartConfirmOpen] = useState(false)
+  const [restarting, setRestarting] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
   // Backup & Restore state (Planning §8)
@@ -167,6 +170,36 @@ export default function SettingsPage() {
       setNotice(`密码修改失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setSavingPassword(false)
+    }
+  }
+
+  const handleRestartServer = async () => {
+    setRestartConfirmOpen(false)
+    setRestarting(true)
+    try {
+      const res = await adminApi.restartServer()
+      setNotice(res.message || "网关服务正在重启，预计 3~5 秒内恢复在线...")
+      const deadline = Date.now() + 25000
+      let backOnline = false
+      await new Promise((r) => setTimeout(r, 1500))
+      while (Date.now() < deadline) {
+        try {
+          await adminApi.getAuthStatus()
+          backOnline = true
+          break
+        } catch {
+          await new Promise((r) => setTimeout(r, 1200))
+        }
+      }
+      if (backOnline) {
+        setNotice("网关服务已重启并恢复在线")
+      } else {
+        setNotice("已发送重启指令，请稍后刷新页面确认服务状态")
+      }
+    } catch (e) {
+      setNotice(`触发重启失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setRestarting(false)
     }
   }
 
@@ -438,7 +471,8 @@ export default function SettingsPage() {
                   <CodeViewer
                     language="text"
                     filename="nginx-mcp-gateway.conf"
-                    maxHeight="150px"
+                    maxHeight="280px"
+                    defaultWrap={false}
                     code={`location /mcp {\n    proxy_pass http://127.0.0.1:8080/mcp;\n    proxy_http_version 1.1;\n    proxy_buffering off;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n}`}
                   />
                 </div>
@@ -446,6 +480,36 @@ export default function SettingsPage() {
                 <GlassButton variant="primary" onClick={handleSaveGateway} disabled={saving}>
                   <Save className="w-4 h-4" /> {saving ? "保存中..." : "保存网关策略"}
                 </GlassButton>
+              </GlassCard>
+
+              <GlassCard className="p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Power className="w-4 h-4 text-amber-400" />
+                      <h3 className="text-lg font-medium text-white">服务运维与安全重启</h3>
+                    </div>
+                    <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                      当后台任务卡滞、下游连接池需要重置或排查异常状态时，可手动触发网关后端服务安全重启。重启前会自动执行 SQLite WAL 刷盘并安全关闭连接池，由 systemd / 容器自动拉起（约 3~5 秒恢复）。
+                    </p>
+                  </div>
+                  <GlassButton
+                    variant="danger"
+                    onClick={() => setRestartConfirmOpen(true)}
+                    disabled={restarting}
+                    className="shrink-0"
+                  >
+                    {restarting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" /> 正在重启并等待恢复...
+                      </>
+                    ) : (
+                      <>
+                        <Power className="w-4 h-4" /> 重启网关服务
+                      </>
+                    )}
+                  </GlassButton>
+                </div>
               </GlassCard>
               </>
             )}
@@ -610,7 +674,9 @@ export default function SettingsPage() {
                       <CodeViewer
                         language="json"
                         filename="restore_preflight.json"
-                        maxHeight="280px"
+                        maxHeight="460px"
+                        defaultWrap={false}
+                        className="min-h-[280px]"
                         code={
                           restorePreview
                             ? JSON.stringify(restorePreview, null, 2)
@@ -943,6 +1009,15 @@ export default function SettingsPage() {
         title="确认恢复全部外观默认"
         description="确定清空所有主题预设的自定义微调并恢复默认吗？"
         confirmLabel="确认恢复"
+      />
+
+      <GlassConfirmModal
+        isOpen={restartConfirmOpen}
+        onClose={() => setRestartConfirmOpen(false)}
+        onConfirm={handleRestartServer}
+        title="确认重启网关服务"
+        description="重启过程约 3~5 秒，期间进行中的 MCP 工具调用与后台任务会中断。确认立即安全重启吗？"
+        confirmLabel="确认重启"
       />
 
       <GlassToast message={notice} onClose={() => setNotice(null)} />

@@ -15,6 +15,7 @@ import {
   adminApi,
   BackendImpactPreview,
   McpBackend,
+  TestBackendResult,
   UpsertBackendInput,
 } from "@/lib/api"
 import {
@@ -30,6 +31,11 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  PlugZap,
+  Loader2,
+  Copy,
+  Check,
+  AlertCircle,
 } from "lucide-react"
 
 interface HeaderRow {
@@ -62,6 +68,19 @@ function createDefaultBearerRows(): HeaderRow[] {
 function isEmptyPresetValue(val: string): boolean {
   const t = val.trim()
   return t === "" || t === "Bearer" || t === "Basic"
+}
+
+function formatHealthStatus(status: string): { label: string; cls: string } {
+  switch (status) {
+    case "healthy":
+      return { label: "健康", cls: "bg-emerald-500/20 text-emerald-300" }
+    case "offline":
+      return { label: "离线", cls: "bg-red-500/20 text-red-300" }
+    case "degraded":
+      return { label: "降级", cls: "bg-amber-500/20 text-amber-300" }
+    default:
+      return { label: "未检测", cls: "bg-white/10 text-[var(--text-secondary)]" }
+  }
 }
 
 const EMPTY_FORM: UpsertBackendInput = {
@@ -100,6 +119,11 @@ export default function BackendsPage() {
   const [argsText, setArgsText] = useState("")
   const [envText, setEnvText] = useState("")
   const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<TestBackendResult | null>(null)
+  const [copiedTestError, setCopiedTestError] = useState(false)
+  const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({})
+  const [errorDetailTarget, setErrorDetailTarget] = useState<McpBackend | null>(null)
 
   // Delete & ID migration impact preview modals (Planning §4.2 & §4.3)
   const [deleteTarget, setDeleteTarget] = useState<McpBackend | null>(null)
@@ -130,6 +154,7 @@ export default function BackendsPage() {
     setHeaderRows(createDefaultBearerRows())
     setArgsText("")
     setEnvText("")
+    setTestResult(null)
     setModalOpen(true)
   }
 
@@ -173,6 +198,7 @@ export default function BackendsPage() {
     }
     setArgsText(b.args.join(" "))
     setEnvText("")
+    setTestResult(null)
     setModalOpen(true)
   }
 
@@ -199,48 +225,74 @@ export default function BackendsPage() {
     setHeaderRows((prev) => prev.filter((r) => r.id !== id))
   }
 
+  const buildPayload = (): UpsertBackendInput => {
+    const parsedEnv: Record<string, string> = {}
+    envText
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .forEach((line) => {
+        const idx = line.indexOf("=")
+        if (idx > 0) {
+          parsedEnv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+        }
+      })
+
+    const customHeaders: Record<string, string> = {}
+    let authHeaderValue = ""
+    if (form.transport_type === "http" && !form.clear_custom_headers) {
+      for (const row of headerRows) {
+        const k = row.key.trim()
+        if (!k || isEmptyPresetValue(row.value)) continue
+        const v = row.value.trim()
+        customHeaders[k] = v
+        if (k.toLowerCase() === "authorization") {
+          authHeaderValue = v
+        }
+      }
+    }
+
+    return {
+      ...form,
+      auth_header: authHeaderValue,
+      clear_auth: Boolean(form.clear_custom_headers),
+      custom_headers: customHeaders,
+      clear_custom_headers: Boolean(form.clear_custom_headers),
+      args: argsText
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      env_vars: parsedEnv,
+    }
+  }
+
+  const handleTestConnection = async () => {
+    setTesting(true)
+    setTestResult(null)
+    setCopiedTestError(false)
+    try {
+      const payload = buildPayload()
+      const res = await adminApi.testBackendConnection(payload)
+      setTestResult(res)
+    } catch (e) {
+      setTestResult({
+        ok: false,
+        latency_ms: 0,
+        protocol_version: form.protocol_version,
+        server_info: "",
+        tool_count: 0,
+        sample_tools: [],
+        error: e instanceof Error ? e.message : String(e),
+      })
+    } finally {
+      setTesting(false)
+    }
+  }
+
   const handleSave = async () => {
     setSaving(true)
     try {
-      const parsedEnv: Record<string, string> = {}
-      envText
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .forEach((line) => {
-          const idx = line.indexOf("=")
-          if (idx > 0) {
-            parsedEnv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
-          }
-        })
-
-      const customHeaders: Record<string, string> = {}
-      let authHeaderValue = ""
-      if (form.transport_type === "http" && !form.clear_custom_headers) {
-        for (const row of headerRows) {
-          const k = row.key.trim()
-          if (!k || isEmptyPresetValue(row.value)) continue
-          const v = row.value.trim()
-          customHeaders[k] = v
-          if (k.toLowerCase() === "authorization") {
-            authHeaderValue = v
-          }
-        }
-      }
-
-      const payload: UpsertBackendInput = {
-        ...form,
-        auth_header: authHeaderValue,
-        clear_auth: Boolean(form.clear_custom_headers),
-        custom_headers: customHeaders,
-        clear_custom_headers: Boolean(form.clear_custom_headers),
-        args: argsText
-          .split(/\s+/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        env_vars: parsedEnv,
-      }
-
+      const payload = buildPayload()
       if (editing) {
         await adminApi.updateBackend(editing.backend_id, payload)
         setNotice(`已更新后端「${payload.display_name}」`)
@@ -258,13 +310,19 @@ export default function BackendsPage() {
   }
 
   const handleSync = async (b: McpBackend) => {
+    if (syncingIds[b.backend_id]) return
+    setSyncingIds((prev) => ({ ...prev, [b.backend_id]: true }))
     try {
       const task = await adminApi.syncBackendTools(b.backend_id)
       setNotice(`已创建连接测试与工具发现任务 (${task.id})`)
       window.dispatchEvent(new CustomEvent("mcp-gateway:open-tasks"))
-      setTimeout(load, 1800)
+      setTimeout(() => {
+        load()
+        setSyncingIds((prev) => ({ ...prev, [b.backend_id]: false }))
+      }, 1500)
     } catch (e) {
       setNotice(`触发同步失败：${e instanceof Error ? e.message : String(e)}`)
+      setSyncingIds((prev) => ({ ...prev, [b.backend_id]: false }))
     }
   }
 
@@ -468,33 +526,42 @@ export default function BackendsPage() {
                 key: "health",
                 header: "健康与工具同步",
                 className: "w-[23%]",
-                render: (b) => (
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] ${
-                          b.health_status === "healthy"
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : b.health_status === "offline"
-                              ? "bg-red-500/20 text-red-300"
-                              : "bg-amber-500/20 text-amber-300"
-                        }`}
-                      >
-                        {b.health_status}
-                      </span>
-                      <span className="text-xs font-mono text-white">{b.tool_count} 个工具</span>
+                render: (b) => {
+                  const health = formatHealthStatus(b.health_status)
+                  return (
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium ${health.cls}`}
+                        >
+                          {health.label}
+                        </span>
+                        <span className="text-xs font-medium tabular-nums text-white">
+                          {b.tool_count} 个工具
+                        </span>
+                      </div>
+                      {b.last_error ? (
+                        <button
+                          type="button"
+                          onClick={() => setErrorDetailTarget(b)}
+                          title="点击查看完整错误详情"
+                          className="group flex items-center gap-1.5 max-w-full text-left cursor-pointer"
+                        >
+                          <span className="text-[11px] text-red-300/90 group-hover:text-red-200 truncate">
+                            {b.last_error}
+                          </span>
+                          <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 text-red-200 group-hover:bg-red-500/35 transition-colors">
+                            查看详情
+                          </span>
+                        </button>
+                      ) : (
+                        <p className="text-[11px] text-[var(--text-muted)] truncate">
+                          前缀: {b.backend_id}__*
+                        </p>
+                      )}
                     </div>
-                    {b.last_error ? (
-                      <p className="text-[11px] text-red-300 truncate" title={b.last_error}>
-                        {b.last_error}
-                      </p>
-                    ) : (
-                      <p className="text-[11px] text-[var(--text-muted)] truncate">
-                        前缀: {b.backend_id}__*
-                      </p>
-                    )}
-                  </div>
-                ),
+                  )
+                },
               },
               {
                 key: "enabled",
@@ -516,69 +583,94 @@ export default function BackendsPage() {
                 key: "actions",
                 header: "操作",
                 className: "w-[16%] text-right",
-                render: (b) => (
-                  <div className="inline-flex items-center justify-end gap-1">
-                    <button
-                      type="button"
-                      onClick={() => handleSync(b)}
-                      title="测试连接并同步工具列表"
-                      className="p-1.5 rounded-lg hover:bg-emerald-500/20 text-emerald-300 transition-colors"
-                    >
-                      <RefreshCw className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openEdit(b)}
-                      title="编辑后端配置"
-                      className="p-1.5 rounded-lg hover:bg-white/10 text-white/80 transition-colors"
-                    >
-                      <Edit className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openMigratePreview(b)}
-                      title="变更 backend_id 与兼容别名迁移"
-                      className="p-1.5 rounded-lg hover:bg-amber-500/20 text-amber-300 transition-colors"
-                    >
-                      <ArrowRightLeft className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openDeletePreview(b)}
-                      title="查看影响并删除后端"
-                      className="p-1.5 rounded-lg hover:bg-red-500/20 text-red-400 transition-colors"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ),
+                render: (b) => {
+                  const isSyncing = Boolean(syncingIds[b.backend_id])
+                  return (
+                    <div className="inline-flex items-center justify-end gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSync(b)}
+                        disabled={isSyncing}
+                        title={isSyncing ? "正在同步..." : "测试连接并同步工具列表"}
+                        className={`p-1.5 rounded-lg transition-all duration-150 cursor-pointer active:scale-90 ${
+                          isSyncing
+                            ? "bg-emerald-500/25 text-emerald-200 cursor-wait"
+                            : "hover:bg-emerald-500/20 text-emerald-300"
+                        }`}
+                      >
+                        <RefreshCw className={`w-4 h-4 ${isSyncing ? "animate-spin" : ""}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEdit(b)}
+                        title="编辑后端配置"
+                        className="p-1.5 rounded-lg hover:bg-white/10 text-white/80 active:scale-90 transition-all duration-150 cursor-pointer"
+                      >
+                        <Edit className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openMigratePreview(b)}
+                        title="变更 backend_id 与兼容别名迁移"
+                        className="p-1.5 rounded-lg hover:bg-amber-500/20 text-amber-300 active:scale-90 transition-all duration-150 cursor-pointer"
+                      >
+                        <ArrowRightLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openDeletePreview(b)}
+                        title="查看影响并删除后端"
+                        className="p-1.5 rounded-lg hover:bg-red-500/20 text-red-400 active:scale-90 transition-all duration-150 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )
+                },
               },
             ]}
           />
         </PageLayout>
       </div>
 
-      {/* 新增 / 编辑后端弹窗：加宽 6xl 左右结构，右侧 JSON 自动换行无底部横向滚动条 */}
+      {/* 新增 / 编辑后端弹窗：加宽 7xl 左右均衡结构，内置实时连接测试与完整报错回显 */}
       <GlassModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? `编辑 MCP 后端 · ${editing.backend_id}` : "新增下游 MCP 后端"}
         subtitle="网关将自动按 `{backend_id}__{original_tool_name}` 生成稳定工具名，避免多后端工具重名冲突"
-        size="6xl"
+        size="7xl"
         height="xl"
         footer={
-          <div className="flex justify-end gap-2.5">
-            <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
-              取消
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <GlassButton
+              variant="default"
+              onClick={handleTestConnection}
+              disabled={testing || saving}
+            >
+              {testing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" /> 正在握手测试...
+                </>
+              ) : (
+                <>
+                  <PlugZap className="w-4 h-4 text-emerald-300" /> 测试连接
+                </>
+              )}
             </GlassButton>
-            <GlassButton variant="primary" onClick={handleSave} disabled={saving}>
-              {saving ? "保存中..." : "保存后端配置"}
-            </GlassButton>
+            <div className="flex items-center gap-2.5">
+              <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
+                取消
+              </GlassButton>
+              <GlassButton variant="primary" onClick={handleSave} disabled={saving}>
+                {saving ? "保存中..." : "保存后端配置"}
+              </GlassButton>
+            </div>
           </div>
         }
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-7 space-y-4">
+          <div className="lg:col-span-6 space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
                 <label className="block text-xs text-theme mb-1.5">
@@ -838,7 +930,88 @@ export default function BackendsPage() {
             </div>
           </div>
 
-          <div className="lg:col-span-5 space-y-3 min-w-0">
+          <div className="lg:col-span-6 space-y-3.5 min-w-0">
+            {testResult && (
+              <div
+                className={`rounded-xl border p-3.5 space-y-2 ${
+                  testResult.ok
+                    ? "bg-emerald-500/10 border-emerald-500/30"
+                    : "bg-red-500/10 border-red-500/35"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-medium">
+                    {testResult.ok ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span className="text-emerald-200">
+                          连接测试成功 · {testResult.latency_ms}ms · 发现 {testResult.tool_count} 个工具
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                        <span className="text-red-200">
+                          连接测试失败{testResult.latency_ms > 0 ? ` (${testResult.latency_ms}ms)` : ""}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  {!testResult.ok && testResult.error && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(testResult.error || "")
+                        setCopiedTestError(true)
+                        setTimeout(() => setCopiedTestError(false), 1800)
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-white/10 hover:bg-white/20 text-white/90 transition-colors cursor-pointer"
+                    >
+                      {copiedTestError ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-300" /> 已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" /> 复制完整报错
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                {testResult.ok ? (
+                  <div className="space-y-1.5 text-xs text-emerald-100/85">
+                    {testResult.server_info && (
+                      <p className="text-[11px] text-emerald-200/80">
+                        服务端信息：{testResult.server_info}（协议 {testResult.protocol_version}）
+                      </p>
+                    )}
+                    {testResult.sample_tools.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {testResult.sample_tools.map((toolName) => (
+                          <span
+                            key={toolName}
+                            className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-mono text-[11px]"
+                          >
+                            {toolName}
+                          </span>
+                        ))}
+                        {testResult.tool_count > testResult.sample_tools.length && (
+                          <span className="px-2 py-0.5 text-[11px] text-emerald-200/70">
+                            +{testResult.tool_count - testResult.sample_tools.length} 更多
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <pre className="text-xs font-mono text-red-200 whitespace-pre-wrap break-all bg-black/30 rounded-lg p-2.5 max-h-48 overflow-y-auto select-text">
+                    {testResult.error || "未知连接错误"}
+                  </pre>
+                )}
+              </div>
+            )}
+
             <p className="text-xs font-medium text-[var(--text-secondary)]">
               实时工具命名空间与路由映射预览
             </p>
@@ -846,7 +1019,7 @@ export default function BackendsPage() {
               language="json"
               filename="namespace-preview.json"
               maxHeight="480px"
-              defaultWrap
+              defaultWrap={false}
               code={JSON.stringify(
                 {
                   backend_id: form.backend_id || "example",
@@ -952,6 +1125,63 @@ export default function BackendsPage() {
             />
           )}
         </div>
+      </GlassModal>
+
+      {/* 完整错误详情弹窗 */}
+      <GlassModal
+        isOpen={Boolean(errorDetailTarget)}
+        onClose={() => setErrorDetailTarget(null)}
+        closeOnBackdrop
+        closeOnEscape
+        title={`错误详情 · ${errorDetailTarget?.backend_id || ""}`}
+        subtitle={
+          errorDetailTarget
+            ? `${errorDetailTarget.transport_type.toUpperCase()} · ${
+                errorDetailTarget.transport_type === "stdio"
+                  ? `${errorDetailTarget.command} ${errorDetailTarget.args.join(" ")}`
+                  : errorDetailTarget.endpoint_url
+              }`
+            : undefined
+        }
+        size="2xl"
+        footer={
+          <div className="flex justify-end gap-2.5">
+            {errorDetailTarget && (
+              <GlassButton
+                variant="default"
+                onClick={() => {
+                  const target = errorDetailTarget
+                  setErrorDetailTarget(null)
+                  openEdit(target)
+                }}
+              >
+                <Edit className="w-3.5 h-3.5" /> 编辑并测试连接
+              </GlassButton>
+            )}
+            <GlassButton variant="primary" onClick={() => setErrorDetailTarget(null)}>
+              关闭
+            </GlassButton>
+          </div>
+        }
+      >
+        {errorDetailTarget && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-secondary)]">
+              <span>协议版本：{errorDetailTarget.protocol_version}</span>
+              <span>超时：{errorDetailTarget.timeout_ms}ms</span>
+              <span>
+                最近更新：{new Date(errorDetailTarget.updated_at).toLocaleString("zh-CN")}
+              </span>
+            </div>
+            <CodeViewer
+              language="text"
+              filename={`${errorDetailTarget.backend_id}-error.log`}
+              maxHeight="400px"
+              defaultWrap
+              code={errorDetailTarget.last_error}
+            />
+          </div>
+        )}
       </GlassModal>
 
       <GlassToast message={notice} onClose={() => setNotice(null)} />

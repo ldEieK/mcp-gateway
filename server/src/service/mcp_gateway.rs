@@ -711,6 +711,20 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
                 }
             }
 
+            let _ = tasks::update_task_stage(
+                state,
+                task_id,
+                "running",
+                "indexing",
+                &format!("正在批量写入 {} 个网关工具路由...", raw_tools.len()),
+                Some(70),
+                0,
+                raw_tools.len() as i64,
+                "",
+                None,
+            )
+            .await;
+
             let now = Utc::now().to_rfc3339();
             let mut tx = state.storage.pool.begin().await?;
             sqlx::query("DELETE FROM mcp_tools WHERE backend_id = ?")
@@ -718,7 +732,7 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
                 .execute(&mut *tx)
                 .await?;
 
-            for (idx, tool) in raw_tools.iter().enumerate() {
+            for tool in &raw_tools {
                 let gw_name = build_gateway_tool_name(backend_id, &tool.name);
                 sqlx::query(
                     "INSERT INTO mcp_tools (id, backend_id, original_name, gateway_name, description, input_schema_json, enabled, synced_at)
@@ -733,20 +747,6 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
                 .bind(&now)
                 .execute(&mut *tx)
                 .await?;
-
-                let _ = tasks::update_task_stage(
-                    state,
-                    task_id,
-                    "running",
-                    "indexing",
-                    "正在写入网关工具路由表...",
-                    Some(((idx + 1) * 100 / raw_tools.len().max(1)) as i64),
-                    (idx + 1) as i64,
-                    raw_tools.len() as i64,
-                    &gw_name,
-                    None,
-                )
-                .await;
             }
 
             sqlx::query(
@@ -866,6 +866,108 @@ async fn load_backend_conn_config(state: &AppState, backend_id: &str) -> Result<
         concurrency_limit: (row.try_get::<i64, _>("concurrency_limit")?.max(1)) as usize,
         enabled: row.try_get::<i64, _>("enabled")? != 0,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestBackendResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub protocol_version: String,
+    pub server_info: String,
+    pub tool_count: usize,
+    pub sample_tools: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub async fn test_backend_connection(
+    state: &AppState,
+    input: UpsertBackendInput,
+) -> AppResult<TestBackendResult> {
+    let transport = input.transport_type.trim().to_ascii_lowercase();
+    if transport != "http" && transport != "stdio" {
+        return Err(AppError::BadRequest(
+            "连接方式仅支持 http 或 stdio".to_string(),
+        ));
+    }
+    if transport == "http" && input.endpoint_url.trim().is_empty() {
+        return Err(AppError::BadRequest("请先填写 HTTP MCP Endpoint URL".to_string()));
+    }
+    if transport == "stdio" && input.command.trim().is_empty() {
+        return Err(AppError::BadRequest("请先填写 stdio 启动命令".to_string()));
+    }
+
+    let mut auth_header = input.auth_header.trim().to_string();
+    let mut custom_headers: HashMap<String, String> = input
+        .custom_headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() || vt.is_empty() {
+                None
+            } else {
+                Some((kt.to_string(), vt.to_string()))
+            }
+        })
+        .collect();
+    let mut env_vars = input.env_vars.clone();
+
+    let bid = input.backend_id.trim();
+    if !bid.is_empty() && !input.clear_custom_headers && custom_headers.is_empty() && auth_header.is_empty() {
+        if let Ok(existing) = load_backend_conn_config(state, bid).await {
+            if !input.clear_auth {
+                auth_header = existing.auth_header;
+            }
+            custom_headers = existing.custom_headers;
+            if env_vars.is_empty() && !input.clear_env {
+                env_vars = existing.env_vars;
+            }
+        }
+    }
+
+    let cfg = BackendConnConfig {
+        backend_id: if bid.is_empty() { "preview".to_string() } else { bid.to_string() },
+        transport_type: transport,
+        endpoint_url: input.endpoint_url.trim().to_string(),
+        command: input.command.trim().to_string(),
+        args: input.args.clone(),
+        auth_header,
+        custom_headers,
+        env_vars,
+        protocol_version: input.protocol_version.trim().to_string(),
+        timeout_ms: input.timeout_ms.clamp(1000, 60_000) as u64,
+        concurrency_limit: input.concurrency_limit.clamp(1, 256) as usize,
+        enabled: true,
+    };
+
+    let started = Instant::now();
+    let outcome = if cfg.transport_type == "stdio" {
+        discover_stdio_backend(&cfg).await
+    } else {
+        discover_http_backend(state, &cfg).await
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    match outcome {
+        Ok((server_info, tools)) => Ok(TestBackendResult {
+            ok: true,
+            latency_ms,
+            protocol_version: cfg.protocol_version,
+            server_info,
+            tool_count: tools.len(),
+            sample_tools: tools.iter().take(8).map(|t| t.name.clone()).collect(),
+            error: None,
+        }),
+        Err(err) => Ok(TestBackendResult {
+            ok: false,
+            latency_ms,
+            protocol_version: cfg.protocol_version,
+            server_info: String::new(),
+            tool_count: 0,
+            sample_tools: Vec::new(),
+            error: Some(err.to_string()),
+        }),
+    }
 }
 
 pub async fn discover_backend_tools_live(

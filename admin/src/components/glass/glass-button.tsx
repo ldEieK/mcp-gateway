@@ -14,7 +14,8 @@ const GlassButton = forwardRef<HTMLButtonElement, GlassButtonProps>(
       <button
         ref={ref}
         className={cn(
-          "rounded-lg font-medium transition-all duration-200 flex items-center justify-center gap-2",
+          "rounded-lg font-medium transition-all duration-150 flex items-center justify-center gap-2 cursor-pointer select-none",
+          "active:scale-[0.97] active:brightness-95",
           "disabled:opacity-45 disabled:pointer-events-none",
           variant === "default" && "glass-button text-[var(--text-primary)]",
           variant === "primary" && "btn-primary",

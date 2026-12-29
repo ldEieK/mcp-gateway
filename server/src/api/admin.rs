@@ -32,7 +32,7 @@ use crate::{
         },
         mcp_gateway::{
             delete_backend, list_aggregated_tools, list_backends, list_recent_tool_calls,
-            migrate_backend_id, preview_backend_impact, route_and_call_tool,
+            migrate_backend_id, preview_backend_impact, test_backend_connection, route_and_call_tool,
             spawn_backend_sync_task, upsert_backend, UpsertBackendInput,
         },
         python_env::{
@@ -60,6 +60,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/dashboard", get(get_dashboard))
         // MCP Backends
         .route("/api/admin/backends", get(api_list_backends).post(api_create_backend))
+        .route("/api/admin/backends/test", post(api_test_backend_connection))
         .route(
             "/api/admin/backends/:backend_id",
             put(api_update_backend).delete(api_delete_backend),
@@ -167,6 +168,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/backup/export", post(api_export_backup))
         .route("/api/admin/backup/preview", post(api_preview_backup))
         .route("/api/admin/backup/restore", post(api_restore_backup))
+        .route("/api/admin/system/restart", post(api_restart_server))
 }
 
 async fn get_dashboard(State(state): State<AppState>) -> AppResult<Json<ApiResponse<Value>>> {
@@ -1346,4 +1348,43 @@ async fn api_restore_backup(
     )
     .await;
     Ok(ApiResponse::ok(result))
+}
+
+
+async fn api_test_backend_connection(
+    State(state): State<AppState>,
+    Json(body): Json<UpsertBackendInput>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let result = test_backend_connection(&state, body).await?;
+    Ok(ApiResponse::ok(json!(result)))
+}
+
+async fn api_restart_server(
+    State(state): State<AppState>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    record_audit(
+        &state.storage,
+        "admin",
+        "system.restart",
+        "system",
+        "mcp-gateway-server",
+        &json!({ "requested_at": Utc::now().to_rfc3339() }),
+    )
+    .await;
+
+    let pool = state.storage.pool.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await;
+        pool.close().await;
+        tracing::warn!("管理员触发网关服务重启，进程即将退出以由 systemd / 容器自动拉起");
+        std::process::exit(0);
+    });
+
+    Ok(ApiResponse::ok(json!({
+        "restarting": true,
+        "message": "网关服务正在重启，预计 3~5 秒内恢复在线"
+    })))
 }

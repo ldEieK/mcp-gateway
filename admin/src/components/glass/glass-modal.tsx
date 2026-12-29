@@ -12,7 +12,7 @@ interface GlassModalProps extends HTMLAttributes<HTMLDivElement> {
   /** 固定在标题栏下方的副头部（如多步骤/多标签切换条），切换标签或滚动正文时位置始终锁定 */
   subHeader?: ReactNode
   footer?: ReactNode
-  size?: "sm" | "md" | "lg" | "xl" | "2xl" | "3xl" | "4xl" | "5xl" | "6xl"
+  size?: "sm" | "md" | "lg" | "xl" | "2xl" | "3xl" | "4xl" | "5xl" | "6xl" | "7xl"
   /** 固定高度档位，避免切换标签页或动态显隐表单项时弹窗上下跳动 */
   height?: "auto" | "md" | "lg" | "xl"
   /** 是否允许点击遮罩空白处关闭弹窗。表单/编辑弹窗默认 false，防止误点丢失输入。 */
@@ -31,6 +31,7 @@ const SIZE_CLASSES: Record<NonNullable<GlassModalProps["size"]>, string> = {
   "4xl": "max-w-4xl",
   "5xl": "max-w-5xl",
   "6xl": "max-w-6xl",
+  "7xl": "max-w-[1360px]",
 }
 
 const HEIGHT_CLASSES: Record<NonNullable<GlassModalProps["height"]>, string> = {
@@ -102,7 +103,7 @@ const GlassModal = forwardRef<HTMLDivElement, GlassModalProps>(
                 type="button"
                 onClick={onClose}
                 aria-label="关闭弹窗"
-                className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-white hover:bg-white/10 active:scale-90 transition-all shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

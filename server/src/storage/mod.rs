@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Result;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
 
 use crate::common::{AppConfig, CryptoService};
@@ -33,7 +33,8 @@ impl Storage {
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(10));
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(20));
 
         let pool = SqlitePoolOptions::new()
             .max_connections(cfg.max_db_connections)

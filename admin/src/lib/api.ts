@@ -53,6 +53,16 @@ export interface UpsertBackendInput {
   enabled: boolean
 }
 
+export interface TestBackendResult {
+  ok: boolean
+  latency_ms: number
+  protocol_version: string
+  server_info: string
+  tool_count: number
+  sample_tools: string[]
+  error?: string | null
+}
+
 export interface BackendImpactPreview {
   backend_id: string
   display_name: string
@@ -493,6 +503,11 @@ export const adminApi = {
     request<BackgroundTask>(`/api/admin/backends/${encodeURIComponent(backendId)}/sync`, {
       method: "POST",
     }),
+  testBackendConnection: (body: UpsertBackendInput) =>
+    request<TestBackendResult>("/api/admin/backends/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   // Tools
   listTools: () => request<AggregatedTool[]>("/api/admin/tools"),
@@ -692,6 +707,10 @@ export const adminApi = {
     request<PythonRuntimeSettings>("/api/admin/settings/python", {
       method: "PUT",
       body: JSON.stringify(body),
+    }),
+  restartServer: () =>
+    request<{ restarting: boolean; message: string }>("/api/admin/system/restart", {
+      method: "POST",
     }),
   exportBackupBlob: async (body: {
     mode: string
