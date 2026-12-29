@@ -1,10 +1,13 @@
-name: Build and Publish Docker Image
+name: Release & Publish Docker Image
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "自定义镜像标签（默认 latest，留空仅推送 latest 与 sha）"
+        description: "自定义镜像标签（手动触发时生效，默认 latest）"
         required: false
         default: "latest"
         type: string
@@ -18,18 +21,13 @@ on:
         required: false
         default: false
         type: boolean
-  push:
-    branches:
-      - main
-    tags:
-      - "v*"
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
-  group: docker-publish-${{ github.ref }}
+  group: docker-release-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -39,14 +37,26 @@ env:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    outputs:
+      repo_lower: ${{ steps.repo.outputs.name }}
+      version_tag: ${{ steps.ver.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set lowercase image name
+      - name: Set lowercase image name and version tag
         id: repo
         run: |
           echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve version tag
+        id: ver
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ inputs.image_tag || 'latest' }}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check optional Docker Hub push
         id: dockerhub
@@ -90,11 +100,10 @@ jobs:
             ${{ env.REGISTRY }}/${{ steps.repo.outputs.name }}
             ${{ steps.dockerhub.outputs.enabled == 'true' && format('{0}/mcp-gateway', secrets.DOCKERHUB_USERNAME) || '' }}
           tags: |
-            type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && (inputs.image_tag == '' || inputs.image_tag == 'latest')) }}
             type=raw,value=${{ inputs.image_tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.image_tag != '' && inputs.image_tag != 'latest' }}
 
       - name: Build and push Docker image
@@ -117,7 +126,50 @@ jobs:
           {
             echo "### Docker 镜像构建与推送完成"
             echo ""
-            echo "**GHCR 镜像地址：** \`ghcr.io/${{ steps.repo.outputs.name }}:${{ inputs.image_tag || 'latest' }}\`"
-            echo ""
-            echo "> **私有仓库公开镜像提示**：GitHub 私有仓库推送到 GHCR 后，默认镜像包为私有。如需让外部免登录 \`docker pull\`，请前往 GitHub 仓库右侧 **Packages → mcp-gateway → Package settings → Change visibility → Public**（只需设置一次，后续推送均保持公开可下载，且源码仓库继续保持私有）。"
+            echo "**GHCR 镜像地址：** \`ghcr.io/${{ steps.repo.outputs.name }}:${{ steps.ver.outputs.tag }}\`"
+            echo "**Latest 标签：** \`ghcr.io/${{ steps.repo.outputs.name }}:latest\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Create GitHub Release
+    needs: build-and-push
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VER: ${{ needs.build-and-push.outputs.version_tag }}
+          REPO_LOWER: ${{ needs.build-and-push.outputs.repo_lower }}
+        run: |
+          NOTES_FILE="/tmp/release-notes.md"
+          cat << NOTES > "$NOTES_FILE"
+          ## Docker 镜像
+
+          \`\`\`bash
+          docker pull ghcr.io/${REPO_LOWER}:${VER}
+          docker pull ghcr.io/${REPO_LOWER}:latest
+          \`\`\`
+
+          ## 快速部署
+
+          参考仓库中的 [\`deploy/\`](./deploy) 目录：
+
+          \`\`\`bash
+          cd deploy
+          cp .env.example .env
+          docker compose pull && docker compose up -d
+          \`\`\`
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "MCP Gateway ${TAG}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" --title "MCP Gateway ${TAG}" --notes-file "$NOTES_FILE" --generate-notes
+          fi
