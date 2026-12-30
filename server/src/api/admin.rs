@@ -211,6 +211,9 @@ async fn get_dashboard(State(state): State<AppState>) -> AppResult<Json<ApiRespo
         .filter(|t| matches!(t.status.as_str(), "queued" | "running"))
         .count();
 
+    state.evict_expired_mcp_sessions(gw.session_ttl_secs);
+    let active_mcp_sessions = state.mcp_sessions.len();
+
     Ok(ApiResponse::ok(json!({
         "gateway": {
             "mcp_endpoint": format!("{}/mcp", gw.public_base_url),
@@ -221,10 +224,7 @@ async fn get_dashboard(State(state): State<AppState>) -> AppResult<Json<ApiRespo
                 .into_iter()
                 .map(|p| p.as_str())
                 .collect::<Vec<_>>(),
-            "active_mcp_sessions": {
-                state.evict_expired_mcp_sessions(gw.session_ttl_secs);
-                state.mcp_sessions.len()
-            },
+            "active_mcp_sessions": active_mcp_sessions,
             "is_plain_http": gw.public_base_url.starts_with("http://"),
             "require_mcp_token": gw.require_mcp_token,
             "admin_auth_enabled": true,
