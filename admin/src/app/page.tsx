@@ -21,7 +21,38 @@ import {
   Terminal,
   Loader2,
   Plus,
+  Play,
+  RotateCcw,
 } from "lucide-react"
+
+function formatShanghaiTime(iso?: string | null): string {
+  if (!iso) return "-"
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return iso.slice(11, 19) || iso
+  return parsed.toLocaleTimeString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  })
+}
+
+function formatShanghaiDateTime(iso?: string | null): string {
+  if (!iso) return "-"
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return iso
+  return parsed.toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  })
+}
 
 export default function DashboardPage() {
   const router = useRouter()
@@ -31,7 +62,77 @@ export default function DashboardPage() {
   const [notice, setNotice] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [viewingCall, setViewingCall] = useState<ToolCallLog | null>(null)
+  const [replayArgsText, setReplayArgsText] = useState("{}")
+  const [replaying, setReplaying] = useState(false)
+  const [replayError, setReplayError] = useState<string | null>(null)
+  const [replayResult, setReplayResult] = useState<{
+    ok: boolean
+    latencyMs: number
+    requestId?: string
+    payload?: unknown
+    error?: string
+  } | null>(null)
   const loadingRef = useRef(false)
+
+  const openCallDetail = (call: ToolCallLog) => {
+    setViewingCall(call)
+    setReplayArgsText(JSON.stringify(call.params_redacted ?? {}, null, 2))
+    setReplayError(null)
+    setReplayResult(null)
+    setReplaying(false)
+  }
+
+  const closeCallDetail = () => {
+    setViewingCall(null)
+    setReplayError(null)
+    setReplayResult(null)
+    setReplaying(false)
+  }
+
+  const runReplay = async () => {
+    if (!viewingCall || replaying) return
+    let parsed: unknown
+    try {
+      parsed = replayArgsText.trim() ? JSON.parse(replayArgsText) : {}
+    } catch {
+      setReplayError("请求参数不是合法的 JSON 格式，请检查后再重放")
+      return
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setReplayError('请求参数必须是 JSON 对象（例如 {"key": "value"}）')
+      return
+    }
+    setReplayError(null)
+    setReplaying(true)
+    const startedAt = performance.now()
+    try {
+      const res = await adminApi.testCallTool(
+        viewingCall.gateway_tool_name,
+        parsed as Record<string, unknown>
+      )
+      const latencyMs = Math.max(1, Math.round(performance.now() - startedAt))
+      setReplayResult({
+        ok: true,
+        latencyMs,
+        requestId: res.request_id,
+        payload: res.result,
+      })
+      setNotice("重放调用已完成")
+      load(false)
+    } catch (e) {
+      const latencyMs = Math.max(1, Math.round(performance.now() - startedAt))
+      const msg = e instanceof Error ? e.message : "重放调用失败"
+      setReplayResult({
+        ok: false,
+        latencyMs,
+        error: msg,
+      })
+      setNotice(`重放失败：${msg}`)
+      load(false)
+    } finally {
+      setReplaying(false)
+    }
+  }
 
   const load = async (manual = false) => {
     if (loadingRef.current) return
@@ -390,10 +491,10 @@ export default function DashboardPage() {
                   <table className="w-full table-fixed text-xs">
                     <thead>
                       <tr className="text-[var(--text-tertiary)] border-b border-white/[0.08]">
-                        <th className="text-left py-2.5 pr-3 w-[34%]">网关工具名</th>
-                        <th className="text-left py-2.5 px-3 w-[18%]">目标后端</th>
-                        <th className="text-left py-2.5 px-3 w-[18%]">客户端</th>
-                        <th className="text-right py-2.5 px-3 w-[14%]">状态 / 延迟</th>
+                        <th className="text-left py-2.5 pr-3 w-[32%]">网关工具名</th>
+                        <th className="text-left py-2.5 px-3 w-[16%]">目标后端</th>
+                        <th className="text-left py-2.5 px-3 w-[16%]">客户端</th>
+                        <th className="text-right py-2.5 px-3 w-[20%]">状态 / 延迟</th>
                         <th className="text-right py-2.5 pl-3 w-[16%]">时间</th>
                       </tr>
                     </thead>
@@ -401,7 +502,7 @@ export default function DashboardPage() {
                       {recentCalls.slice(0, 7).map((c) => (
                         <tr
                           key={c.id}
-                          onClick={() => setViewingCall(c)}
+                          onClick={() => openCallDetail(c)}
                           className="border-b border-white/[0.05] hover:bg-white/[0.04] cursor-pointer transition-colors"
                         >
                           <td className="py-2.5 pr-3 font-mono text-sky-300 truncate">
@@ -414,21 +515,23 @@ export default function DashboardPage() {
                             {c.client_name}
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[11px] ${
-                                c.status === "ok"
-                                  ? "bg-emerald-500/20 text-emerald-300"
-                                  : "bg-red-500/20 text-red-300"
-                              }`}
-                            >
-                              {c.status}
-                            </span>{" "}
-                            <span className="text-[var(--text-muted)] font-mono">
-                              {c.latency_ms}ms
-                            </span>
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <span
+                                className={`inline-flex items-center justify-center min-w-[44px] px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                                  c.status === "ok"
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : "bg-red-500/20 text-red-300"
+                                }`}
+                              >
+                                {c.status}
+                              </span>
+                              <span className="inline-block w-[68px] text-right text-[var(--text-muted)] font-mono tabular-nums">
+                                {c.latency_ms}ms
+                              </span>
+                            </div>
                           </td>
-                          <td className="py-2.5 pl-3 text-right text-[var(--text-muted)] font-mono truncate">
-                            {c.created_at.slice(11, 19)}
+                          <td className="py-2.5 pl-3 text-right text-[var(--text-muted)] font-mono tabular-nums truncate">
+                            {formatShanghaiTime(c.created_at)}
                           </td>
                         </tr>
                       ))}
@@ -491,7 +594,8 @@ export default function DashboardPage() {
 
       <GlassDrawer
         isOpen={Boolean(viewingCall)}
-        onClose={() => setViewingCall(null)}
+        onClose={closeCallDetail}
+        size="xl"
         title={viewingCall?.gateway_tool_name || "调用详情"}
         subtitle={
           viewingCall
@@ -499,40 +603,142 @@ export default function DashboardPage() {
             : ""
         }
         footer={
-          <GlassButton size="sm" onClick={() => setViewingCall(null)}>
-            关闭
-          </GlassButton>
+          <div className="flex items-center justify-end gap-2.5 w-full">
+            <GlassButton size="sm" onClick={closeCallDetail}>
+              关闭
+            </GlassButton>
+            <GlassButton
+              size="sm"
+              variant="primary"
+              disabled={replaying || !viewingCall}
+              onClick={runReplay}
+            >
+              {replaying ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              {replaying ? "正在重放..." : "重放调用"}
+            </GlassButton>
+          </div>
         }
       >
         {viewingCall && (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.08]">
                 <span className="text-[var(--text-muted)] block">来源客户端</span>
-                <span className="text-white font-mono mt-1 block">{viewingCall.client_name}</span>
+                <span className="text-white font-mono mt-1 block truncate">
+                  {viewingCall.client_name}
+                </span>
               </div>
               <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.08]">
                 <span className="text-[var(--text-muted)] block">执行耗时与状态</span>
-                <span className="text-white font-mono mt-1 block">
+                <span className="text-white font-mono tabular-nums mt-1 block">
                   {viewingCall.status} · {viewingCall.latency_ms} ms
                 </span>
               </div>
+              <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.08]">
+                <span className="text-[var(--text-muted)] block">调用时间</span>
+                <span className="text-white font-mono tabular-nums mt-1 block">
+                  {formatShanghaiDateTime(viewingCall.created_at)}
+                </span>
+              </div>
             </div>
+
             {viewingCall.error_message && (
-              <div className="p-3.5 rounded-xl bg-red-500/15 border border-red-500/35 text-xs text-red-200">
+              <div className="p-3.5 rounded-xl bg-red-500/15 border border-red-500/35 text-xs text-red-200 break-words">
                 {viewingCall.error_message}
               </div>
             )}
-            <div>
-              <p className="text-xs text-[var(--text-tertiary)] mb-2">
-                脱敏请求参数 (Redacted Arguments)
-              </p>
-              <CodeViewer
-                code={JSON.stringify(viewingCall.params_redacted, null, 2)}
-                language="json"
-                filename="params_redacted.json"
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-[var(--text-tertiary)]">
+                  请求参数（可编辑后手动重放，原记录已脱敏）
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplayArgsText(JSON.stringify(viewingCall.params_redacted ?? {}, null, 2))
+                    setReplayError(null)
+                  }}
+                  className="inline-flex items-center gap-1 text-xs text-[var(--text-tertiary)] hover:text-white transition-colors"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  恢复原始参数
+                </button>
+              </div>
+              <textarea
+                value={replayArgsText}
+                onChange={(e) => {
+                  setReplayArgsText(e.target.value)
+                  if (replayError) setReplayError(null)
+                }}
+                rows={8}
+                spellCheck={false}
+                className="w-full rounded-xl bg-black/35 border border-white/[0.1] focus:border-[rgba(var(--theme-primary-rgb),0.55)] focus:outline-none px-3.5 py-3 text-xs font-mono text-white/90 leading-relaxed resize-y"
               />
+              {replayError && (
+                <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/35 text-xs text-red-200">
+                  {replayError}
+                </div>
+              )}
             </div>
+
+            {(replaying || replayResult) && (
+              <div className="space-y-2.5 pt-1">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-white">重放执行结果</span>
+                    {!replaying && replayResult && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          replayResult.ok
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-red-500/20 text-red-300"
+                        }`}
+                      >
+                        {replayResult.ok ? "重放成功" : "重放失败"}
+                      </span>
+                    )}
+                  </div>
+                  {!replaying && replayResult && (
+                    <div className="flex items-center gap-3 text-xs text-[var(--text-muted)]">
+                      <span>
+                        耗时{" "}
+                        <span className="font-mono tabular-nums text-white/80">
+                          {replayResult.latencyMs}ms
+                        </span>
+                      </span>
+                      {replayResult.requestId && (
+                        <span>
+                          请求 ID{" "}
+                          <span className="font-mono text-white/80">{replayResult.requestId}</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {replaying ? (
+                  <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] flex items-center gap-2.5 text-xs text-[var(--text-tertiary)]">
+                    <Loader2 className="w-4 h-4 text-theme animate-spin shrink-0" />
+                    <span>正在通过网关执行工具重放调用...</span>
+                  </div>
+                ) : replayResult?.error ? (
+                  <div className="p-3.5 rounded-xl bg-red-500/15 border border-red-500/35 text-xs text-red-200 break-words">
+                    {replayResult.error}
+                  </div>
+                ) : replayResult ? (
+                  <CodeViewer
+                    code={JSON.stringify(replayResult.payload, null, 2)}
+                    language="json"
+                    filename="replay_result.json"
+                  />
+                ) : null}
+              </div>
+            )}
           </div>
         )}
       </GlassDrawer>

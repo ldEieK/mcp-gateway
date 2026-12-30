@@ -270,8 +270,19 @@ export default function TasksPage() {
                 header: "更新时间",
                 className: "w-[12%]",
                 render: (t) => (
-                  <span className="text-xs font-mono text-[var(--text-muted)]">
-                    {t.updated_at.slice(11, 19)}
+                  <span className="text-xs font-mono tabular-nums text-[var(--text-muted)]">
+                    {(() => {
+                      const d = new Date(t.updated_at)
+                      return Number.isNaN(d.getTime())
+                        ? t.updated_at.slice(11, 19)
+                        : d.toLocaleTimeString("zh-CN", {
+                            timeZone: "Asia/Shanghai",
+                            hour12: false,
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            second: "2-digit",
+                          })
+                    })()}
                   </span>
                 ),
               },
