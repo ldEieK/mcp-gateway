@@ -556,7 +556,7 @@ export function Header({ title, tabs = navigationTabs }: HeaderProps) {
                       MCP Gateway
                     </span>
                     <span className="text-[11px] text-white/40 block mt-0.5 leading-tight truncate">
-                      MCP 2026-07-28 · v0.1.0
+                      Multi-Protocol MCP · v0.2.0
                     </span>
                   </div>
                 </Link>

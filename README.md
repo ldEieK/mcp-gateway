@@ -4,11 +4,11 @@
 
 ## 核心特性
 
-1. **标准 MCP 聚合入口 (`/mcp`)**
-   - 首要实现 `2026-07-28` 无状态 Streamable HTTP 协议，并内置 `2025-06-18` / `2025-03-26` / `2024-11-05` 独立兼容协商层；不支持的未知版本返回标准 JSON-RPC 诊断错误。
-   - 支持远程 Streamable HTTP MCP 与本地 `stdio` MCP 子进程两种下游后端接入，具备并发上限信号量、超时控制与单后端故障隔离。
-   - 自动按 `{backend_id}__{original_tool_name}` 生成稳定命名空间前缀，内置规范化重名冲突阻断、删除影响预览与 `backend_id` 变更兼容别名窗口。
-   - 管理接口 (`/api/admin/*`) 与 MCP 协议入口 (`/mcp`)、公开技能分发入口 (`/api/public/skills`) 严格分离。
+1. **多协议状态机 MCP 聚合入口 (`/mcp` & `/sse`)**
+   - 原生并列支持市面主流 5 套 MCP 协议修订版（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`），按客户端 `initialize` 握手动态一对一协商协议版本、绑定真实服务端会话（`Mcp-Session-Id`），并按协商出的协议严格隔离响应结构、批处理策略与扩展方法。
+   - 同时支持 **Streamable HTTP** (`POST/GET/DELETE /mcp`) 与 **Classic HTTP+SSE** (`GET /sse` + `POST /mcp/messages?sessionId=...`) 双传输形态。
+   - 下游后端支持 `http`（Streamable HTTP）、`sse`（HTTP+SSE）与本地 `stdio` 三种传输，默认 `auto` 自动完成下游协议版本握手与会话缓存复用。
+   - 自动按 `{backend_id}_{original_tool_name}` 生成稳定命名空间前缀，管理接口 (`/api/admin/*`) 与 MCP 协议入口严格分离。
 2. **Agent Skills 开放规范技能中心**
    - 遵循 [Agent Skills Specification](https://agentskills.io/specification)，保留原始 `SKILL.md`、`scripts/`、`references/`、`assets/` 目录结构。
    - 支持 **本地文件夹（含多技能目录批量识别）**、**单文件 `SKILL.md` / `.zip` 归档（含路径穿越与符号链接拦截）** 及 **GitHub 仓库（指定分支 / Tag / Commit / 子目录，支持上游变更 Diff 对比更新）** 三类导入方式。

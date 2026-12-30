@@ -1,6 +1,6 @@
 [package]
 name = "mcp-gateway-server"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Self-hosted MCP Gateway & Agent Skills Center (Rust + Axum + SQLite + Python 3 Runtime)"
 

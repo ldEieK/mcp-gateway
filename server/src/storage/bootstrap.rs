@@ -7,6 +7,7 @@ use crate::common::{AppConfig, CryptoService};
 use crate::domain::{
     GatewaySettings, PythonDependencyReport, PythonRuntimeSettings, SkillValidationReport,
 };
+use crate::protocol::McpProtocol;
 
 use super::{
     config_store::{
@@ -96,13 +97,16 @@ pub async fn ensure_default_records(storage: &Storage, cfg: &AppConfig) -> Resul
             require_mcp_token: cfg.require_mcp_token,
             allow_http: cfg.allow_http,
             allowed_origins: cfg.allowed_origins.clone(),
-            default_protocol_version: "2026-07-28".to_string(),
-            enable_legacy_mcp_compat: true,
+            enabled_protocols: McpProtocol::ALL_STRS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            session_ttl_secs: 3600,
             default_backend_timeout_ms: 30_000,
             global_rate_limit_rpm: 600,
             public_base_url: cfg.public_base_url.clone(),
         };
-        save_json_config(storage, KEY_GATEWAY_SETTINGS, "MCP 网关协议与安全配置", &gw).await?;
+        save_json_config(storage, KEY_GATEWAY_SETTINGS, "MCP 网关多协议与安全配置", &gw).await?;
     }
 
     let existing_py: Option<(String,)> =

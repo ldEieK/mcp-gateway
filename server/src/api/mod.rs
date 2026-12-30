@@ -4,7 +4,7 @@ pub mod skills_public;
 
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -313,13 +313,26 @@ pub async fn require_admin_auth(
     ))
 }
 
+async fn health_handler() -> Json<Value> {
+    Json(json!({
+        "code": 0,
+        "msg": "ok",
+        "service": "mcp-gateway-server",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([
+            HeaderName::from_static("mcp-session-id"),
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("mcp-method"),
+        ]);
 
-    // Separate management API plane from MCP protocol endpoint & open Agent Skills distribution plane
     let protected_admin = admin::router()
         .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(
@@ -328,17 +341,8 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     Router::new()
-        .route(
-            "/api/health",
-            get(|| async {
-                Json(json!({
-                    "code": 0,
-                    "msg": "ok",
-                    "service": "mcp-gateway-server",
-                    "version": env!("CARGO_PKG_VERSION")
-                }))
-            }),
-        )
+        .route("/healthz", get(health_handler))
+        .route("/api/health", get(health_handler))
         .merge(auth_router())
         .merge(mcp::router())
         .merge(skills_public::router())
@@ -371,11 +375,9 @@ mod tests {
         let tok = issue_admin_session_token(&state.config.master_key, &rec.password_hash, 3600);
         assert!(verify_admin_session_token(&state, &rec.password_hash, &tok));
 
-        // Password change immediately invalidates previous session tokens
         let rotated = AdminAuthRecord::new_with_password("NewPass#2027", false);
         assert!(!verify_admin_session_token(&state, &rotated.password_hash, &tok));
 
-        // Explicit logout revokes an otherwise unexpired token
         let tok2 = issue_admin_session_token(&state.config.master_key, &rotated.password_hash, 3600);
         assert!(verify_admin_session_token(&state, &rotated.password_hash, &tok2));
         state.revoked_sessions.insert(

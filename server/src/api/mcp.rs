@@ -1,19 +1,29 @@
+use std::convert::Infallible;
+use std::sync::{atomic::Ordering, Arc};
+use std::time::Duration;
+
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
-    routing::post,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use futures::stream;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use uuid::Uuid;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
-    domain::SkillRecord,
+    domain::{GatewaySettings, SkillRecord},
+    protocol::{McpClientSession, McpProtocol, McpTransportKind, SseOutboundFrame},
     service::{
         audit::{verify_api_token, VerifiedClientToken},
-        mcp_gateway::{list_aggregated_tools, route_and_call_tool, SUPPORTED_MCP_VERSIONS},
+        mcp_gateway::{list_aggregated_tools, route_and_call_tool},
         skills_center::{get_skill, list_skill_files, list_skills, read_skill_file_content},
     },
     state::AppState,
@@ -23,93 +33,59 @@ use crate::{
 const SKILL_URI_SCHEME: &str = "skill://";
 const DEFAULT_CACHE_TTL_MS: u64 = 60_000;
 
-const LEGACY_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_LEGACY_VERSION: &str = "2025-11-25";
+const GATEWAY_INSTRUCTIONS: &str = "Multi-protocol MCP Gateway aggregating downstream MCP servers (`{backend_id}_{tool_name}`) and Agent Skills (`skill://{skill_id}/SKILL.md`). Negotiates each client session across MCP 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25, and 2026-07-28.";
 
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/mcp",
-        post(handle_mcp_post)
-            .get(handle_mcp_get)
-            .delete(handle_mcp_delete),
-    )
+    Router::new()
+        .route(
+            "/mcp",
+            post(handle_mcp_post)
+                .get(handle_mcp_get)
+                .delete(handle_mcp_delete),
+        )
+        .route("/sse", get(handle_classic_sse_get))
+        .route("/mcp/sse", get(handle_classic_sse_get))
+        .route("/mcp/messages", post(handle_classic_sse_post))
+        .route("/messages", post(handle_classic_sse_post))
 }
 
-async fn handle_mcp_delete(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let gw = load_gateway_settings(&state.storage).await;
-    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
-        return resp;
-    }
-    StatusCode::NO_CONTENT.into_response()
+#[derive(Debug, Default, Deserialize)]
+struct SessionQuery {
+    #[serde(alias = "sessionId", alias = "session_id")]
+    session_id: Option<String>,
+    token: Option<String>,
 }
 
-fn infer_proto_from_session_id(headers: &HeaderMap) -> Option<String> {
-    let sid = headers.get("mcp-session-id")?.to_str().ok()?.trim();
-    if let Some(rest) = sid.strip_prefix("legacy_") {
-        for ver in LEGACY_MCP_VERSIONS {
-            if rest.starts_with(ver) {
-                return Some((*ver).to_string());
-            }
-        }
-        return Some(DEFAULT_LEGACY_VERSION.to_string());
-    }
-    None
+struct SseSessionDropGuard {
+    state: AppState,
+    session_id: String,
 }
 
-async fn handle_mcp_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let gw = load_gateway_settings(&state.storage).await;
-    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
-        return resp;
+impl Drop for SseSessionDropGuard {
+    fn drop(&mut self) {
+        self.state.mcp_sessions.remove(&self.session_id);
     }
-
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if accept.contains("text/event-stream") {
-        let body = ": mcp-gateway streamable-http endpoint ready\n\n";
-        let mut resp = (StatusCode::OK, body).into_response();
-        resp.headers_mut().insert(
-            "Content-Type",
-            HeaderValue::from_static("text/event-stream"),
-        );
-        resp.headers_mut()
-            .insert("Cache-Control", HeaderValue::from_static("no-cache"));
-        return resp;
-    }
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "endpoint": "/mcp",
-            "transport": "streamable-http",
-            "primaryProtocolVersion": "2026-07-28",
-            "compatibleVersions": SUPPORTED_MCP_VERSIONS,
-            "extensions": ["io.modelcontextprotocol/skills"],
-            "legacySkillsVia": ["prompts/list", "prompts/get", "resources/list", "resources/read"],
-            "requireAuth": gw.require_mcp_token,
-        })),
-    )
-        .into_response()
 }
 
-async fn handle_mcp_post(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Response {
-    let gw = load_gateway_settings(&state.storage).await;
+struct AuthenticatedClient {
+    client_name: String,
+    skill_token: Option<VerifiedClientToken>,
+}
 
-    // 1. Origin & DNS Rebinding guard
-    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
-        return resp;
-    }
-
-    // 2. Client API Token guard (when enabled or token supplied)
+async fn authenticate_and_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    gw: &GatewaySettings,
+    rpc_id: Value,
+) -> Result<AuthenticatedClient, Response> {
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| query_token.map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("");
 
     let mut client_name = headers
@@ -128,15 +104,15 @@ async fn handle_mcp_post(
                 verified_skill_token = Some(tok);
             }
             None => {
-                return (
+                return Err((
                     StatusCode::UNAUTHORIZED,
                     Json(jsonrpc_error(
-                        payload.get("id").cloned().unwrap_or(Value::Null),
+                        rpc_id,
                         -32001,
                         "未授权访问：请在 Authorization: Bearer <API_TOKEN> 中提供具备 `mcp:call` 权限的凭证",
                     )),
                 )
-                    .into_response();
+                    .into_response());
             }
         }
     } else if !bearer.is_empty() {
@@ -146,15 +122,13 @@ async fn handle_mcp_post(
             client_name = format!("token:{}", tok.token_name);
             verified_skill_token = Some(tok);
         } else if let Some(tok) =
-            verify_api_token(&state.storage, &state.config.admin_token, bearer, "skills:read")
-                .await
+            verify_api_token(&state.storage, &state.config.admin_token, bearer, "skills:read").await
         {
             client_name = format!("token:{}", tok.token_name);
             verified_skill_token = Some(tok);
         }
     }
 
-    // 3. Simple per-client RPM rate limit check
     if gw.global_rate_limit_rpm > 0 {
         let now_min = chrono::Utc::now().timestamp() as u64 / 60;
         let mut entry = state
@@ -166,253 +140,1034 @@ async fn handle_mcp_post(
         } else {
             entry.1 += 1;
             if i64::from(entry.1) > gw.global_rate_limit_rpm {
-                return (
+                return Err((
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(jsonrpc_error(
-                        payload.get("id").cloned().unwrap_or(Value::Null),
+                        rpc_id,
                         -32005,
                         "请求频率超过网关全局限流阈值 (RPM)",
                     )),
                 )
-                    .into_response();
+                    .into_response());
             }
         }
     }
 
-    // 4. Protocol version header check (`MCP-Protocol-Version` or 2026-07-28 `_meta`)
-    let header_proto = headers
-        .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            payload
-                .pointer("/params/_meta/modelcontextprotocol~1protocolVersion")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-        });
+    Ok(AuthenticatedClient {
+        client_name,
+        skill_token: verified_skill_token,
+    })
+}
 
-    if let Some(ref hp) = header_proto {
-        let is_supported = if hp == "2026-07-28" {
-            true
-        } else {
-            gw.enable_legacy_mcp_compat && SUPPORTED_MCP_VERSIONS.contains(&hp.as_str())
-        };
-        if !is_supported {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(jsonrpc_error(
-                    payload.get("id").cloned().unwrap_or(Value::Null),
-                    -32600,
-                    &format!(
-                        "不支持的 MCP-Protocol-Version `{hp}`。当前网关支持版本: {}",
-                        SUPPORTED_MCP_VERSIONS.join(", ")
-                    ),
-                )),
-            )
-                .into_response();
-        }
+async fn handle_mcp_delete(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let gw = load_gateway_settings(&state.storage).await;
+    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
+        return resp;
+    }
+    if let Err(resp) = authenticate_and_rate_limit(&state, &headers, None, &gw, Value::Null).await {
+        return resp;
     }
 
-    let session_proto = infer_proto_from_session_id(&headers);
-    let effective_proto = header_proto
-        .or(session_proto)
-        .unwrap_or_else(|| gw.default_protocol_version.clone());
+    let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "终止会话请求缺少 `Mcp-Session-Id` 请求头",
+            )),
+        )
+            .into_response();
+    };
 
-    // Handle batch or single JSON-RPC 2.0 message
+    if state.mcp_sessions.remove(sid).is_some() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(jsonrpc_error(
+                Value::Null,
+                -32001,
+                &format!("MCP 会话 `{sid}` 不存在或已过期"),
+            )),
+        )
+            .into_response()
+    }
+}
+
+async fn handle_mcp_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SessionQuery>,
+) -> Response {
+    let gw = load_gateway_settings(&state.storage).await;
+    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
+        return resp;
+    }
+    state.evict_expired_mcp_sessions(gw.session_ttl_secs);
+
+    let accept = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    if accept.contains("text/event-stream") {
+        if let Err(resp) = authenticate_and_rate_limit(
+            &state,
+            &headers,
+            query.token.as_deref(),
+            &gw,
+            Value::Null,
+        )
+        .await
+        {
+            return resp;
+        }
+
+        let sid_opt = headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(query.session_id);
+
+        if let Some(sid) = sid_opt {
+            let Some(sess_ref) = state.mcp_sessions.get(&sid) else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(jsonrpc_error(
+                        Value::Null,
+                        -32001,
+                        &format!("MCP 会话 `{sid}` 不存在或已过期，请重新执行 initialize 握手"),
+                    )),
+                )
+                    .into_response();
+            };
+            let session = sess_ref.value().clone();
+            drop(sess_ref);
+            session.touch();
+            let proto = session.protocol();
+
+            let sess_rx = session.sse_tx.subscribe();
+            let notif_rx = state.mcp_notifications_tx.subscribe();
+
+            let sse_stream = stream::unfold(
+                (sess_rx, notif_rx),
+                |(mut s_rx, mut n_rx)| async move {
+                    loop {
+                        tokio::select! {
+                            msg = s_rx.recv() => {
+                                match msg {
+                                    Ok(frame) => {
+                                        let ev = Event::default().event(frame.event).data(frame.data);
+                                        return Some((Ok::<Event, Infallible>(ev), (s_rx, n_rx)));
+                                    }
+                                    Err(RecvError::Lagged(_)) => continue,
+                                    Err(RecvError::Closed) => return None,
+                                }
+                            }
+                            notif = n_rx.recv() => {
+                                match notif {
+                                    Ok(val) => {
+                                        if let Ok(text) = serde_json::to_string(&val) {
+                                            let ev = Event::default().event("message").data(text);
+                                            return Some((Ok::<Event, Infallible>(ev), (s_rx, n_rx)));
+                                        }
+                                    }
+                                    Err(RecvError::Lagged(_)) => continue,
+                                    Err(RecvError::Closed) => return None,
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+
+            let mut resp = Sse::new(sse_stream)
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&session.session_id) {
+                resp.headers_mut().insert("Mcp-Session-Id", hv);
+            }
+            if proto.uses_protocol_version_header() {
+                if let Ok(hv) = HeaderValue::from_str(proto.as_str()) {
+                    resp.headers_mut().insert("MCP-Protocol-Version", hv);
+                }
+            }
+            return resp;
+        }
+
+        // Stateless notification stream on GET /mcp (when no session ID is provided)
+        let notif_rx = state.mcp_notifications_tx.subscribe();
+        let sse_stream = stream::unfold(notif_rx, |mut n_rx| async move {
+            loop {
+                match n_rx.recv().await {
+                    Ok(val) => {
+                        if let Ok(text) = serde_json::to_string(&val) {
+                            let ev = Event::default().event("message").data(text);
+                            return Some((Ok::<Event, Infallible>(ev), n_rx));
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        });
+
+        return Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+            .into_response();
+    }
+
+    let enabled_protocols: Vec<&str> = McpProtocol::parse_enabled_list(&gw.enabled_protocols)
+        .into_iter()
+        .map(|p| p.as_str())
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "service": "mcp-gateway",
+            "version": env!("CARGO_PKG_VERSION"),
+            "transports": {
+                "streamableHttp": "/mcp",
+                "classicHttpSse": {
+                    "sseEndpoint": "/sse",
+                    "messageEndpoint": "/mcp/messages"
+                }
+            },
+            "enabledProtocols": enabled_protocols,
+            "activeSessions": state.mcp_sessions.len(),
+            "extensions": ["io.modelcontextprotocol/skills"],
+            "requireAuth": gw.require_mcp_token,
+        })),
+    )
+        .into_response()
+}
+
+/// MCP 2024-11-05 Classic HTTP+SSE Transport (`GET /sse` -> emits `event: endpoint` with session POST URI)
+async fn handle_classic_sse_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SessionQuery>,
+) -> Response {
+    let gw = load_gateway_settings(&state.storage).await;
+    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
+        return resp;
+    }
+    state.evict_expired_mcp_sessions(gw.session_ttl_secs);
+
+    let auth = match authenticate_and_rate_limit(
+        &state,
+        &headers,
+        query.token.as_deref(),
+        &gw,
+        Value::Null,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let enabled_protocols = McpProtocol::parse_enabled_list(&gw.enabled_protocols);
+    let default_sse_proto = if enabled_protocols.contains(&McpProtocol::V2024_11_05) {
+        McpProtocol::V2024_11_05
+    } else {
+        *enabled_protocols.last().unwrap_or(&McpProtocol::V2024_11_05)
+    };
+
+    let session = Arc::new(McpClientSession::new(
+        default_sse_proto,
+        McpTransportKind::ClassicHttpSse,
+        auth.client_name,
+        false,
+    ));
+    let sid = session.session_id.clone();
+    state.mcp_sessions.insert(sid.clone(), session.clone());
+
+    let endpoint_uri = match query.token.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(tok) => format!(
+            "/mcp/messages?sessionId={}&token={}",
+            sid,
+            urlencoding::encode(tok.trim())
+        ),
+        None => format!("/mcp/messages?sessionId={sid}"),
+    };
+
+    let initial_event = Event::default().event("endpoint").data(endpoint_uri);
+    let sess_rx = session.sse_tx.subscribe();
+    let notif_rx = state.mcp_notifications_tx.subscribe();
+    let guard = SseSessionDropGuard {
+        state: state.clone(),
+        session_id: sid.clone(),
+    };
+
+    let sse_stream = stream::unfold(
+        (Some(initial_event), sess_rx, notif_rx, session.clone(), guard),
+        |(first_ev, mut s_rx, mut n_rx, sess, guard)| async move {
+            if let Some(ev) = first_ev {
+                return Some((Ok::<Event, Infallible>(ev), (None, s_rx, n_rx, sess, guard)));
+            }
+            loop {
+                tokio::select! {
+                    msg = s_rx.recv() => {
+                        match msg {
+                            Ok(SseOutboundFrame { event, data }) => {
+                                let ev = Event::default().event(event).data(data);
+                                return Some((Ok::<Event, Infallible>(ev), (None, s_rx, n_rx, sess, guard)));
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => return None,
+                        }
+                    }
+                    notif = n_rx.recv() => {
+                        match notif {
+                            Ok(val) => {
+                                if sess.handshake_completed.load(Ordering::Acquire) {
+                                    if let Ok(text) = serde_json::to_string(&val) {
+                                        let ev = Event::default().event("message").data(text);
+                                        return Some((Ok::<Event, Infallible>(ev), (None, s_rx, n_rx, sess, guard)));
+                                    }
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    let mut resp = Sse::new(sse_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&sid) {
+        resp.headers_mut().insert("Mcp-Session-Id", hv);
+    }
+    resp
+}
+
+/// MCP 2024-11-05 Classic HTTP+SSE Message POST Endpoint (`POST /mcp/messages?sessionId=...`)
+async fn handle_classic_sse_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SessionQuery>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let gw = load_gateway_settings(&state.storage).await;
+    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
+        return resp;
+    }
+    state.evict_expired_mcp_sessions(gw.session_ttl_secs);
+
+    let auth = match authenticate_and_rate_limit(
+        &state,
+        &headers,
+        query.token.as_deref(),
+        &gw,
+        payload.get("id").cloned().unwrap_or(Value::Null),
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let Some(sid) = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                payload.get("id").cloned().unwrap_or(Value::Null),
+                -32600,
+                "HTTP+SSE 消息请求缺少 `sessionId` 查询参数",
+            )),
+        )
+            .into_response();
+    };
+
+    let Some(sess_ref) = state.mcp_sessions.get(sid) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(jsonrpc_error(
+                payload.get("id").cloned().unwrap_or(Value::Null),
+                -32001,
+                &format!("HTTP+SSE 会话 `{sid}` 不存在或已断开"),
+            )),
+        )
+            .into_response();
+    };
+    let session = sess_ref.value().clone();
+    drop(sess_ref);
+    session.touch();
+
+    let enabled_protocols = McpProtocol::parse_enabled_list(&gw.enabled_protocols);
+
     if let Some(arr) = payload.as_array() {
+        if session.handshake_completed.load(Ordering::Acquire)
+            && !session.protocol().allows_jsonrpc_batch()
+        {
+            let err = jsonrpc_error(
+                Value::Null,
+                -32600,
+                &format!(
+                    "MCP 协议版本 `{}` 不支持 JSON-RPC 批量数组请求",
+                    session.protocol().as_str()
+                ),
+            );
+            session.push_jsonrpc(&err);
+            return StatusCode::ACCEPTED.into_response();
+        }
         let mut responses = Vec::new();
         for item in arr {
-            if let Some(r) = dispatch_single_rpc(
+            if let Some(r) = process_session_message(
                 &state,
+                &session,
                 item,
-                &client_name,
-                &effective_proto,
-                gw.enable_legacy_mcp_compat,
+                &auth.client_name,
+                &enabled_protocols,
                 gw.require_mcp_token,
-                verified_skill_token.as_ref(),
+                auth.skill_token.as_ref(),
             )
             .await
             {
                 responses.push(r);
             }
         }
+        if !responses.is_empty() {
+            session.push_jsonrpc(&Value::Array(responses));
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    if let Some(res_json) = process_session_message(
+        &state,
+        &session,
+        &payload,
+        &auth.client_name,
+        &enabled_protocols,
+        gw.require_mcp_token,
+        auth.skill_token.as_ref(),
+    )
+    .await
+    {
+        session.push_jsonrpc(&res_json);
+    }
+
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Unified Streamable HTTP Endpoint (`POST /mcp`) supporting full per-client protocol negotiation.
+async fn handle_mcp_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let gw = load_gateway_settings(&state.storage).await;
+    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
+        return resp;
+    }
+    state.evict_expired_mcp_sessions(gw.session_ttl_secs);
+
+    let auth = match authenticate_and_rate_limit(
+        &state,
+        &headers,
+        None,
+        &gw,
+        payload.get("id").cloned().unwrap_or(Value::Null),
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let enabled_protocols = McpProtocol::parse_enabled_list(&gw.enabled_protocols);
+    let enabled_strs: Vec<&str> = enabled_protocols.iter().map(|p| p.as_str()).collect();
+
+    // Extract explicit protocol header or 2026-07-28 `_meta` protocol declaration if present
+    let declared_header_proto_raw = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .pointer("/params/_meta/modelcontextprotocol~1protocolVersion")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    // Look up session if client passed `Mcp-Session-Id`
+    let header_session_id = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let existing_session = if let Some(ref sid) = header_session_id {
+        match state.mcp_sessions.get(sid) {
+            Some(s) => {
+                let cloned = s.value().clone();
+                cloned.touch();
+                Some(cloned)
+            }
+            None => {
+                // Per MCP Streamable HTTP spec: HTTP 404 Not Found signals invalid/expired session ID
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(jsonrpc_error(
+                        payload.get("id").cloned().unwrap_or(Value::Null),
+                        -32001,
+                        &format!(
+                            "MCP 会话 `{sid}` 不存在或已过期，请重新发送 `initialize` 握手建立新会话"
+                        ),
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    // Case A: Single JSON-RPC object
+    if payload.is_object() {
+        let method = payload.get("method").and_then(|m| m.as_str()).unwrap_or("");
+
+        // 1. Standard MCP `initialize` Handshake (negotiates exact protocol per client!)
+        if method == "initialize" {
+            let id = payload.get("id").cloned().unwrap_or(Value::Null);
+            let Some(requested_ver) = payload
+                .pointer("/params/protocolVersion")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(jsonrpc_error(
+                        id,
+                        -32602,
+                        "MCP `initialize` 握手请求缺少必填参数 `params.protocolVersion`",
+                    )),
+                )
+                    .into_response();
+            };
+
+            let Some(negotiated) = McpProtocol::negotiate(requested_ver, &enabled_protocols) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(jsonrpc_error(
+                        id,
+                        -32602,
+                        &format!(
+                            "网关未启用任何可与 `{requested_ver}` 协商的 MCP 协议版本（已启用: {}）",
+                            enabled_strs.join(", ")
+                        ),
+                    )),
+                )
+                    .into_response();
+            };
+
+            let peer_client_name = extract_client_info_name(&payload, &auth.client_name);
+            let session = match existing_session {
+                Some(sess) => {
+                    sess.set_protocol(negotiated);
+                    sess.set_client_name(peer_client_name);
+                    sess.handshake_completed.store(true, Ordering::Release);
+                    sess
+                }
+                None => {
+                    let sess = Arc::new(McpClientSession::new(
+                        negotiated,
+                        McpTransportKind::StreamableHttp,
+                        peer_client_name,
+                        true,
+                    ));
+                    state
+                        .mcp_sessions
+                        .insert(sess.session_id.clone(), sess.clone());
+                    sess
+                }
+            };
+
+            let res_body = build_initialize_response(id, negotiated);
+            let mut resp = (StatusCode::OK, Json(res_body)).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&session.session_id) {
+                resp.headers_mut().insert("Mcp-Session-Id", hv);
+            }
+            if negotiated.uses_protocol_version_header() {
+                if let Ok(hv) = HeaderValue::from_str(negotiated.as_str()) {
+                    resp.headers_mut().insert("MCP-Protocol-Version", hv);
+                }
+            }
+            resp.headers_mut()
+                .insert("Mcp-Method", HeaderValue::from_static("initialize"));
+            return resp;
+        }
+
+        // 2. MCP 2026-07-28 Stateless Discovery (`server/discover`)
+        if method == "server/discover" {
+            let id = payload.get("id").cloned().unwrap_or(Value::Null);
+            if !enabled_protocols.contains(&McpProtocol::V2026_07_28) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(jsonrpc_error(
+                        id,
+                        -32601,
+                        &format!(
+                            "当前网关未启用 MCP `2026-07-28` 无状态 `server/discover` 协议，请使用 `initialize` 握手（已启用版本: {}）",
+                            enabled_strs.join(", ")
+                        ),
+                    )),
+                )
+                    .into_response();
+            }
+
+            let cache_scope = if gw.require_mcp_token {
+                "private"
+            } else {
+                "public"
+            };
+            let res_body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "supportedVersions": enabled_strs,
+                    "capabilities": McpProtocol::V2026_07_28.build_server_capabilities(),
+                    "instructions": GATEWAY_INSTRUCTIONS,
+                    "ttlMs": DEFAULT_CACHE_TTL_MS,
+                    "cacheScope": cache_scope,
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": McpProtocol::V2026_07_28.build_server_info()
+                    }
+                }
+            });
+
+            let mut resp = (StatusCode::OK, Json(res_body)).into_response();
+            resp.headers_mut().insert(
+                "MCP-Protocol-Version",
+                HeaderValue::from_static("2026-07-28"),
+            );
+            resp.headers_mut()
+                .insert("Mcp-Method", HeaderValue::from_static("server/discover"));
+            return resp;
+        }
+    }
+
+    // 3. Resolve negotiated protocol strictly from active session OR explicit 2026-07-28 stateless declaration
+    let (active_proto, effective_client_name, active_session_id) =
+        match resolve_request_protocol(
+            existing_session.as_ref(),
+            declared_header_proto_raw.as_deref(),
+            &enabled_protocols,
+            &auth.client_name,
+            payload.get("id").cloned().unwrap_or(Value::Null),
+        ) {
+            Ok(resolved) => resolved,
+            Err(err_resp) => return err_resp,
+        };
+
+    // 4. Batch JSON-RPC 2.0 enforcement per negotiated protocol revision
+    if let Some(arr) = payload.as_array() {
+        if !active_proto.allows_jsonrpc_batch() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!(
+                        "当前会话协商的 MCP 协议版本 `{}` 已废除 JSON-RPC 数组批处理请求（仅 2024-11-05 / 2025-03-26 支持批处理）",
+                        active_proto.as_str()
+                    ),
+                )),
+            )
+                .into_response();
+        }
+        if arr.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(Value::Null, -32600, "JSON-RPC 批量请求数组不能为空")),
+            )
+                .into_response();
+        }
+
+        let mut responses = Vec::new();
+        for item in arr {
+            if let Some(ref sess) = existing_session {
+                if let Some(r) = process_session_message(
+                    &state,
+                    sess,
+                    item,
+                    &effective_client_name,
+                    &enabled_protocols,
+                    gw.require_mcp_token,
+                    auth.skill_token.as_ref(),
+                )
+                .await
+                {
+                    responses.push(r);
+                }
+            } else if let Some(r) = dispatch_rpc_for_protocol(
+                &state,
+                item,
+                &effective_client_name,
+                active_proto,
+                gw.require_mcp_token,
+                auth.skill_token.as_ref(),
+            )
+            .await
+            {
+                responses.push(r);
+            }
+        }
+
         if responses.is_empty() {
             return StatusCode::ACCEPTED.into_response();
         }
         let mut resp = (StatusCode::OK, Json(Value::Array(responses))).into_response();
-        let _ = resp.headers_mut().insert(
-            "MCP-Protocol-Version",
-            HeaderValue::from_str(&effective_proto)
-                .unwrap_or_else(|_| HeaderValue::from_static("2026-07-28")),
-        );
+        attach_protocol_headers(&mut resp, active_proto, active_session_id.as_deref(), None);
         return resp;
     }
 
-    match dispatch_single_rpc(
+    // 5. Single post-handshake or stateless 2026-07-28 RPC dispatch
+    let method = payload.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    if method == "notifications/initialized" {
+        if let Some(ref sess) = existing_session {
+            sess.initialized.store(true, Ordering::Release);
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    match dispatch_rpc_for_protocol(
         &state,
         &payload,
-        &client_name,
-        &effective_proto,
-        gw.enable_legacy_mcp_compat,
+        &effective_client_name,
+        active_proto,
         gw.require_mcp_token,
-        verified_skill_token.as_ref(),
+        auth.skill_token.as_ref(),
     )
     .await
     {
         Some(res_json) => {
-            let method = payload.get("method").and_then(|m| m.as_str()).unwrap_or("");
-            let is_legacy_init = method == "initialize" && res_json.get("result").is_some();
-
-            let negotiated = if method == "server/discover" {
-                "2026-07-28".to_string()
-            } else {
-                res_json
-                    .pointer("/result/protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&effective_proto)
-                    .to_string()
-            };
-
             let mut resp = (StatusCode::OK, Json(res_json)).into_response();
-            if let Ok(hv) = HeaderValue::from_str(&negotiated) {
-                resp.headers_mut().insert("MCP-Protocol-Version", hv);
-            }
-            if !method.is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(method) {
-                    resp.headers_mut().insert("Mcp-Method", hv);
-                }
-            }
-            if is_legacy_init {
-                let sid = format!("legacy_{}_{}", negotiated, Uuid::new_v4().simple());
-                if let Ok(hv) = HeaderValue::from_str(&sid) {
-                    resp.headers_mut().insert("Mcp-Session-Id", hv);
-                }
-            }
+            attach_protocol_headers(
+                &mut resp,
+                active_proto,
+                active_session_id.as_deref(),
+                Some(method),
+            );
             resp
         }
         None => StatusCode::ACCEPTED.into_response(),
     }
 }
 
-fn build_server_capabilities(include_extensions: bool) -> Value {
-    let mut caps = json!({
-        "tools": {
-            "listChanged": true
-        },
-        "prompts": {
-            "listChanged": true
-        },
-        "resources": {
-            "subscribe": false,
-            "listChanged": true
-        }
-    });
-    if include_extensions {
-        if let Some(obj) = caps.as_object_mut() {
-            obj.insert(
-                "extensions".to_string(),
-                json!({
-                    "io.modelcontextprotocol/skills": {
-                        "directoryRead": true
-                    }
-                }),
-            );
+fn attach_protocol_headers(
+    resp: &mut Response,
+    proto: McpProtocol,
+    session_id: Option<&str>,
+    method: Option<&str>,
+) {
+    if let Some(sid) = session_id {
+        if let Ok(hv) = HeaderValue::from_str(sid) {
+            resp.headers_mut().insert("Mcp-Session-Id", hv);
         }
     }
-    caps
+    if proto.uses_protocol_version_header() {
+        if let Ok(hv) = HeaderValue::from_str(proto.as_str()) {
+            resp.headers_mut().insert("MCP-Protocol-Version", hv);
+        }
+    }
+    if let Some(m) = method.filter(|s| !s.is_empty()) {
+        if let Ok(hv) = HeaderValue::from_str(m) {
+            resp.headers_mut().insert("Mcp-Method", hv);
+        }
+    }
 }
 
-fn build_server_info() -> Value {
-    json!({
-        "name": "mcp-gateway",
-        "version": env!("CARGO_PKG_VERSION")
-    })
+fn resolve_request_protocol(
+    existing_session: Option<&Arc<McpClientSession>>,
+    declared_header_proto: Option<&str>,
+    enabled_protocols: &[McpProtocol],
+    fallback_client_name: &str,
+    rpc_id: Value,
+) -> Result<(McpProtocol, String, Option<String>), Response> {
+    let enabled_strs: Vec<&str> = enabled_protocols.iter().map(|p| p.as_str()).collect();
+
+    if let Some(raw_hdr) = declared_header_proto {
+        let Some(parsed_hdr) = McpProtocol::parse(raw_hdr) else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32600,
+                    &format!(
+                        "不支持的 MCP-Protocol-Version `{raw_hdr}`。当前网关已启用版本: {}",
+                        enabled_strs.join(", ")
+                    ),
+                )),
+            )
+                .into_response());
+        };
+        if !enabled_protocols.contains(&parsed_hdr) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32600,
+                    &format!(
+                        "协议版本 `{raw_hdr}` 当前已在网关系统设置中停用（已启用版本: {}）",
+                        enabled_strs.join(", ")
+                    ),
+                )),
+            )
+                .into_response());
+        }
+
+        if let Some(sess) = existing_session {
+            if !sess.handshake_completed.load(Ordering::Acquire) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(jsonrpc_error(
+                        rpc_id,
+                        -32002,
+                        "当前会话尚未完成 `initialize` 协议握手",
+                    )),
+                )
+                    .into_response());
+            }
+            let sess_proto = sess.protocol();
+            if sess_proto != parsed_hdr {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(jsonrpc_error(
+                        rpc_id,
+                        -32600,
+                        &format!(
+                            "请求头 MCP-Protocol-Version `{}` 与当前会话握手协商版本 `{}` 不一致",
+                            parsed_hdr.as_str(),
+                            sess_proto.as_str()
+                        ),
+                    )),
+                )
+                    .into_response());
+            }
+            return Ok((
+                sess_proto,
+                sess.client_name(),
+                Some(sess.session_id.clone()),
+            ));
+        }
+
+        // No `Mcp-Session-Id` header supplied: only MCP 2026-07-28 defines stateless session-free calls!
+        if parsed_hdr == McpProtocol::V2026_07_28 {
+            return Ok((
+                McpProtocol::V2026_07_28,
+                fallback_client_name.to_string(),
+                None,
+            ));
+        }
+
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                rpc_id,
+                -32002,
+                &format!(
+                    "MCP `{}` 为有状态会话协议：请先发送 `initialize` 握手并在后续请求携带 `Mcp-Session-Id` 请求头",
+                    parsed_hdr.as_str()
+                ),
+            )),
+        )
+            .into_response());
+    }
+
+    // No `MCP-Protocol-Version` header supplied -> MUST belong to an initialized `Mcp-Session-Id`!
+    if let Some(sess) = existing_session {
+        if !sess.handshake_completed.load(Ordering::Acquire) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32002,
+                    "当前会话尚未完成 `initialize` 协议握手",
+                )),
+            )
+                .into_response());
+        }
+        let sess_proto = sess.protocol();
+        if !enabled_protocols.contains(&sess_proto) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32600,
+                    &format!("会话协议 `{}` 已被管理员停用，请重新握手", sess_proto.as_str()),
+                )),
+            )
+                .into_response());
+        }
+        return Ok((
+            sess_proto,
+            sess.client_name(),
+            Some(sess.session_id.clone()),
+        ));
+    }
+
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(jsonrpc_error(
+            rpc_id,
+            -32002,
+            "未检测到已握手的 MCP 会话：请先发送 `initialize` 请求完成协议版本协商（或为 MCP 2026-07-28 无状态请求显式携带 `MCP-Protocol-Version: 2026-07-28`）",
+        )),
+    )
+        .into_response())
 }
 
-const GATEWAY_INSTRUCTIONS: &str = "Unified MCP Gateway aggregating downstream MCP servers (`{backend_id}_{tool_name}`) and Agent Skills. Supports both MCP 2026-07-28 Skills extension (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get`, `resources/read`, `resources/directory/read`) and legacy Prompts/Resources (`prompts/list`, `prompts/get`, `resources/list`, `resources/read`).";
-
-async fn dispatch_single_rpc(
+async fn process_session_message(
     state: &AppState,
+    session: &Arc<McpClientSession>,
     msg: &Value,
-    client_name: &str,
-    effective_proto: &str,
-    allow_legacy: bool,
+    fallback_client_name: &str,
+    enabled_protocols: &[McpProtocol],
     require_mcp_token: bool,
     skill_token: Option<&VerifiedClientToken>,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let id_opt = msg.get("id").cloned();
 
-    // JSON-RPC notifications (no `id`) return 202 Accepted (None)
+    if method == "initialize" {
+        let id = id_opt.unwrap_or(Value::Null);
+        let Some(requested_ver) = msg
+            .pointer("/params/protocolVersion")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(jsonrpc_error(
+                id,
+                -32602,
+                "MCP `initialize` 握手缺少 `params.protocolVersion`",
+            ));
+        };
+
+        let Some(negotiated) = McpProtocol::negotiate(requested_ver, enabled_protocols) else {
+            return Some(jsonrpc_error(
+                id,
+                -32602,
+                &format!("无法与客户端请求版本 `{requested_ver}` 协商出可用协议"),
+            ));
+        };
+
+        let peer_name = extract_client_info_name(msg, fallback_client_name);
+        session.set_protocol(negotiated);
+        session.set_client_name(peer_name);
+        session.handshake_completed.store(true, Ordering::Release);
+        return Some(build_initialize_response(id, negotiated));
+    }
+
+    if method == "notifications/initialized" {
+        session.initialized.store(true, Ordering::Release);
+        return None;
+    }
+
+    if !session.handshake_completed.load(Ordering::Acquire) {
+        return id_opt.map(|id| {
+            jsonrpc_error(
+                id,
+                -32002,
+                "请先在当前会话上执行 `initialize` 协议握手后再调用业务方法",
+            )
+        });
+    }
+
+    dispatch_rpc_for_protocol(
+        state,
+        msg,
+        &session.client_name(),
+        session.protocol(),
+        require_mcp_token,
+        skill_token,
+    )
+    .await
+}
+
+fn extract_client_info_name(msg: &Value, fallback: &str) -> String {
+    if let Some(name) = msg
+        .pointer("/params/clientInfo/name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ver) = msg
+            .pointer("/params/clientInfo/version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{name}@{ver}");
+        }
+        return name.to_string();
+    }
+    fallback.to_string()
+}
+
+fn build_initialize_response(id: Value, negotiated: McpProtocol) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": negotiated.as_str(),
+            "capabilities": negotiated.build_server_capabilities(),
+            "serverInfo": negotiated.build_server_info(),
+            "instructions": GATEWAY_INSTRUCTIONS
+        }
+    })
+}
+
+async fn dispatch_rpc_for_protocol(
+    state: &AppState,
+    msg: &Value,
+    client_name: &str,
+    proto: McpProtocol,
+    require_mcp_token: bool,
+    skill_token: Option<&VerifiedClientToken>,
+) -> Option<Value> {
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id_opt = msg.get("id").cloned();
+
     if id_opt.is_none() || method.starts_with("notifications/") {
         return None;
     }
     let id = id_opt.unwrap_or(Value::Null);
+    let cache_scope = if require_mcp_token { "private" } else { "public" };
 
     match method {
-        // MCP 2026-07-28 stateless capability discovery (spec-compliant DiscoverResult)
-        "server/discover" => {
-            let supported_versions: Vec<&str> = if allow_legacy {
-                SUPPORTED_MCP_VERSIONS.to_vec()
-            } else {
-                vec!["2026-07-28"]
-            };
-            let cache_scope = if require_mcp_token { "private" } else { "public" };
-
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "resultType": "complete",
-                    "supportedVersions": supported_versions,
-                    "capabilities": build_server_capabilities(true),
-                    "instructions": GATEWAY_INSTRUCTIONS,
-                    "ttlMs": DEFAULT_CACHE_TTL_MS,
-                    "cacheScope": cache_scope,
-                    "_meta": {
-                        "io.modelcontextprotocol/serverInfo": build_server_info()
-                    }
-                }
-            }))
-        }
-
-        // Legacy MCP initialize handshake (2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05)
-        "initialize" => {
-            if !allow_legacy {
-                return Some(jsonrpc_error(
-                    id,
-                    -32601,
-                    "当前网关已禁用旧版 initialize 握手，请使用 MCP 2026-07-28 server/discover",
-                ));
-            }
-
-            let requested_ver = msg
-                .pointer("/params/protocolVersion")
-                .and_then(|v| v.as_str())
-                .unwrap_or(DEFAULT_LEGACY_VERSION);
-
-            // Per MCP spec: echo exact supported legacy version, or fall back to highest supported
-            // legacy initialize version (2025-11-25) so clients can decide compatibility cleanly.
-            let negotiated = if LEGACY_MCP_VERSIONS.contains(&requested_ver) {
-                requested_ver
-            } else {
-                DEFAULT_LEGACY_VERSION
-            };
-
-            let include_extensions = negotiated >= "2025-11-25";
-
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": negotiated,
-                    "capabilities": build_server_capabilities(include_extensions),
-                    "serverInfo": build_server_info(),
-                    "instructions": GATEWAY_INSTRUCTIONS
-                }
-            }))
-        }
-
         "ping" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -420,37 +1175,52 @@ async fn dispatch_single_rpc(
         })),
 
         // ---------------------------------------------------------------
-        // Tools (Downstream aggregated MCP tools)
+        // Aggregated Downstream Tools (`tools/list`, `tools/call`)
         // ---------------------------------------------------------------
         "tools/list" => match list_aggregated_tools(state, true).await {
             Ok(tools) => {
+                let include_meta = proto.supports_entity_title_and_meta();
                 let items: Vec<Value> = tools
                     .into_iter()
                     .map(|t| {
-                        json!({
-                            "name": t.gateway_name,
-                            "description": format!("[{}] {}", t.backend_id, t.description),
-                            "inputSchema": t.input_schema,
-                            "_meta": {
-                                "sourceBackendId": t.backend_id,
-                                "sourceBackendName": t.backend_display_name,
-                                "originalToolName": t.original_name
-                            }
-                        })
+                        let mut obj = Map::new();
+                        obj.insert("name".to_string(), json!(t.gateway_name));
+                        if include_meta {
+                            obj.insert(
+                                "title".to_string(),
+                                json!(format!("{} · {}", t.backend_display_name, t.original_name)),
+                            );
+                        }
+                        obj.insert(
+                            "description".to_string(),
+                            json!(format!("[{}] {}", t.backend_id, t.description)),
+                        );
+                        obj.insert("inputSchema".to_string(), t.input_schema);
+                        if include_meta {
+                            obj.insert(
+                                "_meta".to_string(),
+                                json!({
+                                    "sourceBackendId": t.backend_id,
+                                    "sourceBackendName": t.backend_display_name,
+                                    "originalToolName": t.original_name
+                                }),
+                            );
+                        }
+                        Value::Object(obj)
                     })
                     .collect();
+
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": {
-                        "resultType": "complete",
-                        "ttlMs": DEFAULT_CACHE_TTL_MS,
-                        "cacheScope": "private",
-                        "tools": items
-                    }
+                    "result": proto.wrap_list_result("tools", items, cache_scope, DEFAULT_CACHE_TTL_MS)
                 }))
             }
-            Err(e) => Some(jsonrpc_error(id, -32603, &format!("加载聚合工具列表失败: {e}"))),
+            Err(e) => Some(jsonrpc_error(
+                id,
+                -32603,
+                &format!("加载聚合工具列表失败: {e}"),
+            )),
         },
 
         "tools/call" => {
@@ -469,7 +1239,7 @@ async fn dispatch_single_rpc(
                 &args,
                 &req_id,
                 client_name,
-                effective_proto,
+                proto.as_str(),
             )
             .await
             {
@@ -483,23 +1253,41 @@ async fn dispatch_single_rpc(
         }
 
         // ---------------------------------------------------------------
-        // New MCP 2026-07-28 Skills Extension (SEP-2640: io.modelcontextprotocol/skills)
+        // MCP Skills Extension (`skills/list`, `skills/get`, `resources/directory/read`)
+        // Strictly isolated to protocols supporting `extensions` (2025-11-25 & 2026-07-28)
         // ---------------------------------------------------------------
-        "skills/list" => match handle_skills_list(state, skill_token).await {
-            Ok(skills) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "resultType": "complete",
-                    "ttlMs": DEFAULT_CACHE_TTL_MS,
-                    "cacheScope": "private",
-                    "skills": skills
-                }
-            })),
-            Err((code, err_msg)) => Some(jsonrpc_error(id, code, &err_msg)),
-        },
+        "skills/list" => {
+            if !proto.supports_extensions() {
+                return Some(jsonrpc_error(
+                    id,
+                    -32601,
+                    &format!(
+                        "当前会话协议版本 `{}` 不包含 `skills/list` 扩展方法（请使用 `prompts/list` / `resources/list`，或以 2025-11-25 / 2026-07-28 握手）",
+                        proto.as_str()
+                    ),
+                ));
+            }
+            match handle_skills_list(state, skill_token).await {
+                Ok(skills) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": proto.wrap_list_result("skills", skills, "private", DEFAULT_CACHE_TTL_MS)
+                })),
+                Err((code, err_msg)) => Some(jsonrpc_error(id, code, &err_msg)),
+            }
+        }
 
         "skills/get" => {
+            if !proto.supports_extensions() {
+                return Some(jsonrpc_error(
+                    id,
+                    -32601,
+                    &format!(
+                        "当前会话协议版本 `{}` 不包含 `skills/get` 扩展方法（请使用 `prompts/get` / `resources/read`，或以 2025-11-25 / 2026-07-28 握手）",
+                        proto.as_str()
+                    ),
+                ));
+            }
             let uri_or_id = msg
                 .pointer("/params/uri")
                 .and_then(|v| v.as_str())
@@ -510,33 +1298,32 @@ async fn dispatch_single_rpc(
                 return Some(jsonrpc_error(id, -32602, "skills/get 缺少 `params.uri`"));
             }
             match handle_skills_get(state, uri_or_id, skill_token).await {
-                Ok(skill_entry) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "resultType": "complete",
-                        "ttlMs": DEFAULT_CACHE_TTL_MS,
-                        "cacheScope": "private",
-                        "skill": skill_entry
+                Ok(skill_entry) => {
+                    let mut result_obj = Map::new();
+                    if proto.supports_cache_envelope() {
+                        result_obj.insert("resultType".to_string(), json!("complete"));
+                        result_obj.insert("ttlMs".to_string(), json!(DEFAULT_CACHE_TTL_MS));
+                        result_obj.insert("cacheScope".to_string(), json!("private"));
                     }
-                })),
+                    result_obj.insert("skill".to_string(), skill_entry);
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": Value::Object(result_obj)
+                    }))
+                }
                 Err((code, err_msg)) => Some(jsonrpc_error(id, code, &err_msg)),
             }
         }
 
         // ---------------------------------------------------------------
-        // Legacy + Standard MCP Prompts (prompts/list & prompts/get)
+        // Standard MCP Prompts (`prompts/list`, `prompts/get`)
         // ---------------------------------------------------------------
-        "prompts/list" => match handle_prompts_list(state, skill_token).await {
+        "prompts/list" => match handle_prompts_list(state, proto, skill_token).await {
             Ok(prompts) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "resultType": "complete",
-                    "ttlMs": DEFAULT_CACHE_TTL_MS,
-                    "cacheScope": "private",
-                    "prompts": prompts
-                }
+                "result": proto.wrap_list_result("prompts", prompts, "private", DEFAULT_CACHE_TTL_MS)
             })),
             Err((code, err_msg)) => Some(jsonrpc_error(id, code, &err_msg)),
         },
@@ -548,7 +1335,10 @@ async fn dispatch_single_rpc(
             let task_arg = msg
                 .pointer("/params/arguments/task")
                 .and_then(|v| v.as_str())
-                .or_else(|| msg.pointer("/params/arguments/context").and_then(|v| v.as_str()))
+                .or_else(|| {
+                    msg.pointer("/params/arguments/context")
+                        .and_then(|v| v.as_str())
+                })
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
@@ -563,40 +1353,52 @@ async fn dispatch_single_rpc(
         }
 
         // ---------------------------------------------------------------
-        // Shared MCP Resources (resources/list, resources/templates/list, resources/read, resources/directory/read)
+        // Standard MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)
         // ---------------------------------------------------------------
-        "resources/list" => match handle_resources_list(state, skill_token).await {
+        "resources/list" => match handle_resources_list(state, proto, skill_token).await {
             Ok(resources) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "resultType": "complete",
-                    "ttlMs": DEFAULT_CACHE_TTL_MS,
-                    "cacheScope": "private",
-                    "resources": resources
-                }
+                "result": proto.wrap_list_result("resources", resources, "private", DEFAULT_CACHE_TTL_MS)
             })),
             Err((code, err_msg)) => Some(jsonrpc_error(id, code, &err_msg)),
         },
 
-        "resources/templates/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "resourceTemplates": [
-                    {
-                        "uriTemplate": "skill://{skill_id}/{path}",
-                        "name": "Agent Skill Resource",
-                        "description": "按技能标识与相对路径读取 SKILL.md、参考文档或脚本文件",
-                        "mimeType": "text/markdown"
-                    }
-                ]
+        "resources/templates/list" => {
+            let mut tpl = Map::new();
+            tpl.insert(
+                "uriTemplate".to_string(),
+                json!("skill://{skill_id}/{path}"),
+            );
+            tpl.insert("name".to_string(), json!("Agent Skill Resource"));
+            if proto.supports_entity_title_and_meta() {
+                tpl.insert("title".to_string(), json!("Agent Skill 文件资源模板"));
             }
-        })),
+            tpl.insert(
+                "description".to_string(),
+                json!("按技能标识与相对路径读取 SKILL.md、参考文档或脚本文件"),
+            );
+            tpl.insert("mimeType".to_string(), json!("text/markdown"));
+
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": proto.wrap_list_result(
+                    "resourceTemplates",
+                    vec![Value::Object(tpl)],
+                    "public",
+                    DEFAULT_CACHE_TTL_MS
+                )
+            }))
+        }
 
         "resources/read" => {
             let Some(uri) = msg.pointer("/params/uri").and_then(|v| v.as_str()) else {
-                return Some(jsonrpc_error(id, -32602, "resources/read 缺少 `params.uri`"));
+                return Some(jsonrpc_error(
+                    id,
+                    -32602,
+                    "resources/read 缺少 `params.uri`",
+                ));
             };
             match handle_resources_read(state, uri, skill_token).await {
                 Ok(contents) => Some(json!({
@@ -611,6 +1413,16 @@ async fn dispatch_single_rpc(
         }
 
         "resources/directory/read" => {
+            if !proto.supports_extensions() {
+                return Some(jsonrpc_error(
+                    id,
+                    -32601,
+                    &format!(
+                        "当前会话协议版本 `{}` 不支持 `resources/directory/read` 扩展方法",
+                        proto.as_str()
+                    ),
+                ));
+            }
             let Some(uri) = msg.pointer("/params/uri").and_then(|v| v.as_str()) else {
                 return Some(jsonrpc_error(
                     id,
@@ -633,13 +1445,16 @@ async fn dispatch_single_rpc(
         other => Some(jsonrpc_error(
             id,
             -32601,
-            &format!("未知或暂未启用的 MCP 方法 `{other}`"),
+            &format!(
+                "MCP 协议 `{}` 下未知或不支持的方法 `{other}`",
+                proto.as_str()
+            ),
         )),
     }
 }
 
 // -------------------------------------------------------------------------
-// Skills Permission & Protocol Helpers (SEP-2640 + Legacy Prompts/Resources)
+// Skills Permission & Protocol Dialect Helpers
 // -------------------------------------------------------------------------
 
 fn is_skill_permitted(sk: &SkillRecord, token: Option<&VerifiedClientToken>) -> bool {
@@ -765,28 +1580,40 @@ async fn handle_skills_get(
 
 async fn handle_prompts_list(
     state: &AppState,
+    proto: McpProtocol,
     token: Option<&VerifiedClientToken>,
 ) -> Result<Vec<Value>, (i32, String)> {
     let permitted = load_permitted_skills(state, token).await?;
+    let include_meta = proto.supports_entity_title_and_meta();
     Ok(permitted
         .into_iter()
         .map(|sk| {
-            json!({
-                "name": sk.skill_id,
-                "title": sk.name,
-                "description": sk.description,
-                "arguments": [
+            let mut obj = Map::new();
+            obj.insert("name".to_string(), json!(sk.skill_id));
+            if include_meta {
+                obj.insert("title".to_string(), json!(sk.name));
+            }
+            obj.insert("description".to_string(), json!(sk.description));
+            obj.insert(
+                "arguments".to_string(),
+                json!([
                     {
                         "name": "task",
                         "description": "可选：希望使用该技能处理的具体任务或补充上下文",
                         "required": false
                     }
-                ],
-                "_meta": {
-                    "skillUri": format!("{SKILL_URI_SCHEME}{}/SKILL.md", sk.skill_id),
-                    "version": sk.version
-                }
-            })
+                ]),
+            );
+            if include_meta {
+                obj.insert(
+                    "_meta".to_string(),
+                    json!({
+                        "skillUri": format!("{SKILL_URI_SCHEME}{}/SKILL.md", sk.skill_id),
+                        "version": sk.version
+                    }),
+                );
+            }
+            Value::Object(obj)
         })
         .collect())
 }
@@ -821,7 +1648,8 @@ async fn handle_prompts_get(
 
     let mut full_text = md_text;
     if !supporting.is_empty() {
-        full_text.push_str("\n\n---\n\n## Available Supporting Skill Resources (via `resources/read`)\n");
+        full_text
+            .push_str("\n\n---\n\n## Available Supporting Skill Resources (via `resources/read`)\n");
         full_text.push_str(&supporting.join("\n"));
     }
 
@@ -851,9 +1679,11 @@ async fn handle_prompts_get(
 
 async fn handle_resources_list(
     state: &AppState,
+    proto: McpProtocol,
     token: Option<&VerifiedClientToken>,
 ) -> Result<Vec<Value>, (i32, String)> {
     let permitted = load_permitted_skills(state, token).await?;
+    let include_meta = proto.supports_entity_title_and_meta();
     let mut out = Vec::new();
     for sk in permitted {
         let files = list_skill_files(state, &sk.skill_id)
@@ -883,14 +1713,16 @@ async fn handle_resources_list(
             );
             item.insert("mimeType".to_string(), json!(guess_mime_type(rel)));
             item.insert("size".to_string(), json!(f.size_bytes));
-            if let Some(sha) = f.sha256 {
-                item.insert(
-                    "_meta".to_string(),
-                    json!({
-                        "io.modelcontextprotocol.skills/skillId": sk.skill_id,
-                        "io.modelcontextprotocol.skills/sha256": sha
-                    }),
-                );
+            if include_meta {
+                if let Some(sha) = f.sha256 {
+                    item.insert(
+                        "_meta".to_string(),
+                        json!({
+                            "io.modelcontextprotocol.skills/skillId": sk.skill_id,
+                            "io.modelcontextprotocol.skills/sha256": sha
+                        }),
+                    );
+                }
             }
             out.push(Value::Object(item));
         }
@@ -1146,9 +1978,20 @@ mod tests {
     }
 
     #[test]
-    fn guess_mime_type_maps_common_skill_files() {
-        assert_eq!(guess_mime_type("SKILL.md"), "text/markdown");
-        assert_eq!(guess_mime_type("scripts/deploy.py"), "text/x-python");
-        assert_eq!(guess_mime_type("config.json"), "application/json");
+    fn uninitialized_requests_are_rejected_instead_of_returning_latest_protocol() {
+        let enabled = McpProtocol::ALL.to_vec();
+        // No session and no explicit 2026-07-28 header -> must error
+        let res = resolve_request_protocol(None, None, &enabled, "test-client", json!(1));
+        assert!(res.is_err());
+
+        // Older stateful protocol header without session -> must error
+        let res_old =
+            resolve_request_protocol(None, Some("2024-11-05"), &enabled, "test-client", json!(1));
+        assert!(res_old.is_err());
+
+        // Explicit 2026-07-28 stateless header -> resolves cleanly to 2026-07-28
+        let res_2026 =
+            resolve_request_protocol(None, Some("2026-07-28"), &enabled, "test-client", json!(1));
+        assert_eq!(res_2026.unwrap().0, McpProtocol::V2026_07_28);
     }
 }

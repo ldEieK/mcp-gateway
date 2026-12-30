@@ -1,13 +1,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::protocol::McpProtocol;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpBackend {
     pub backend_id: String,
     pub display_name: String,
     pub description: String,
     pub tags: Vec<String>,
-    /// "http" | "stdio"
+    /// "http" | "sse" | "stdio"
     pub transport_type: String,
     pub endpoint_url: String,
     pub command: String,
@@ -16,7 +18,11 @@ pub struct McpBackend {
     pub has_env_secrets: bool,
     #[serde(default)]
     pub custom_header_keys: Vec<String>,
+    /// Configured protocol mode: "auto" or an explicit revision ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
     pub protocol_version: String,
+    /// Actual protocol revision negotiated during downstream handshake
+    #[serde(default)]
+    pub negotiated_protocol: String,
     pub timeout_ms: i64,
     pub max_retries: i64,
     pub concurrency_limit: i64,
@@ -27,7 +33,6 @@ pub struct McpBackend {
     pub last_synced_at: Option<String>,
     pub last_error: String,
     pub tool_count: i64,
-    pub alias_from: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -64,7 +69,7 @@ pub struct ToolCallLog {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillValidationIssue {
-    pub severity: String, // "error" | "warning" | "info"
+    pub severity: String,
     pub code: String,
     pub message: String,
     pub path: Option<String>,
@@ -92,9 +97,8 @@ pub struct PythonDependencyItem {
     pub package_name: String,
     pub version_spec: String,
     pub installed_version: Option<String>,
-    /// "stdlib" | "satisfied" | "missing" | "conflict"
     pub category: String,
-    pub source: String, // "requirements.txt" | "pyproject.toml" | "ast_scan"
+    pub source: String,
     pub conflict_detail: Option<String>,
 }
 
@@ -104,7 +108,7 @@ pub struct PythonDependencyReport {
     pub script_files: Vec<String>,
     pub declaration_files: Vec<String>,
     pub requires_python: Option<String>,
-    pub target_env: String, // "none" | "shared" | "isolated"
+    pub target_env: String,
     pub target_env_path: String,
     pub stdlib_modules: Vec<String>,
     pub items: Vec<PythonDependencyItem>,
@@ -123,7 +127,6 @@ pub struct SkillRecord {
     pub name: String,
     pub description: String,
     pub version: String,
-    /// "local_dir" | "local_file" | "github" | "builtin"
     pub source_type: String,
     pub source_uri: String,
     pub source_branch: String,
@@ -131,9 +134,7 @@ pub struct SkillRecord {
     pub upstream_commit: String,
     pub latest_upstream_commit: String,
     pub has_upstream_update: bool,
-    /// "public" | "authorized" | "private"
     pub visibility: String,
-    /// "valid" | "warning" | "invalid"
     pub validation_status: String,
     pub validation_report: SkillValidationReport,
     pub enabled: bool,
@@ -141,9 +142,7 @@ pub struct SkillRecord {
     pub total_bytes: i64,
     pub content_sha256: String,
     pub has_python_scripts: bool,
-    /// "inherit" | "shared" | "isolated"
     pub env_strategy: String,
-    /// "not_applicable" | "satisfied" | "missing" | "conflict" | "installing" | "failed"
     pub deps_status: String,
     pub deps_report: PythonDependencyReport,
     pub created_at: String,
@@ -176,7 +175,6 @@ pub struct BackgroundTask {
     pub task_type: String,
     pub target_id: String,
     pub target_name: String,
-    /// "queued" | "running" | "waiting_confirm" | "succeeded" | "failed" | "cancelled" | "unknown"
     pub status: String,
     pub stage: String,
     pub stage_message: String,
@@ -221,15 +219,45 @@ pub struct AuditLogEntry {
     pub created_at: String,
 }
 
+fn default_allow_http() -> bool {
+    true
+}
+fn default_enabled_protocols() -> Vec<String> {
+    McpProtocol::ALL_STRS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+fn default_session_ttl_secs() -> u64 {
+    3600
+}
+fn default_backend_timeout_ms() -> i64 {
+    30_000
+}
+fn default_rate_limit_rpm() -> i64 {
+    600
+}
+fn default_public_base_url() -> String {
+    "http://127.0.0.1:8080".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewaySettings {
+    #[serde(default)]
     pub require_mcp_token: bool,
+    #[serde(default = "default_allow_http")]
     pub allow_http: bool,
+    #[serde(default)]
     pub allowed_origins: Vec<String>,
-    pub default_protocol_version: String,
-    pub enable_legacy_mcp_compat: bool,
+    #[serde(default = "default_enabled_protocols")]
+    pub enabled_protocols: Vec<String>,
+    #[serde(default = "default_session_ttl_secs")]
+    pub session_ttl_secs: u64,
+    #[serde(default = "default_backend_timeout_ms")]
     pub default_backend_timeout_ms: i64,
+    #[serde(default = "default_rate_limit_rpm")]
     pub global_rate_limit_rpm: i64,
+    #[serde(default = "default_public_base_url")]
     pub public_base_url: String,
 }
 
@@ -239,11 +267,11 @@ impl Default for GatewaySettings {
             require_mcp_token: false,
             allow_http: true,
             allowed_origins: Vec::new(),
-            default_protocol_version: "2026-07-28".to_string(),
-            enable_legacy_mcp_compat: true,
-            default_backend_timeout_ms: 30_000,
-            global_rate_limit_rpm: 600,
-            public_base_url: "http://127.0.0.1:8080".to_string(),
+            enabled_protocols: default_enabled_protocols(),
+            session_ttl_secs: default_session_ttl_secs(),
+            default_backend_timeout_ms: default_backend_timeout_ms(),
+            global_rate_limit_rpm: default_rate_limit_rpm(),
+            public_base_url: default_public_base_url(),
         }
     }
 }
@@ -251,7 +279,7 @@ impl Default for GatewaySettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PythonRuntimeSettings {
     pub python_bin: String,
-    pub default_env_strategy: String, // "shared" | "isolated"
+    pub default_env_strategy: String,
     pub pypi_index_url: String,
     pub auto_install_on_import: bool,
     pub script_timeout_sec: u64,
@@ -277,7 +305,7 @@ impl Default for PythonRuntimeSettings {
 pub struct BackupManifest {
     pub format_version: String,
     pub exported_at: String,
-    pub export_mode: String, // "full" | "config_only" | "skills_only" | "selective"
+    pub export_mode: String,
     pub gateway_version: String,
     pub includes_configs: bool,
     pub backend_ids: Vec<String>,

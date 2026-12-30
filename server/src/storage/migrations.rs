@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS mcp_backends (
     env_encrypted TEXT NOT NULL DEFAULT '',
     auth_header_encrypted TEXT NOT NULL DEFAULT '',
     custom_headers_encrypted TEXT NOT NULL DEFAULT '',
-    protocol_version TEXT NOT NULL DEFAULT '2026-07-28',
+    protocol_version TEXT NOT NULL DEFAULT 'auto',
+    negotiated_protocol TEXT NOT NULL DEFAULT '',
     timeout_ms INTEGER NOT NULL DEFAULT 30000,
     max_retries INTEGER NOT NULL DEFAULT 1,
     concurrency_limit INTEGER NOT NULL DEFAULT 16,
@@ -41,14 +42,6 @@ CREATE TABLE IF NOT EXISTS mcp_backends (
     last_error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS backend_aliases (
-    old_backend_id TEXT PRIMARY KEY,
-    target_backend_id TEXT NOT NULL,
-    expires_at TEXT,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (target_backend_id) REFERENCES mcp_backends(backend_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS mcp_tools (
@@ -69,7 +62,7 @@ CREATE TABLE IF NOT EXISTS tool_call_logs (
     id TEXT PRIMARY KEY,
     request_id TEXT NOT NULL DEFAULT '',
     client_name TEXT NOT NULL DEFAULT 'mcp-client',
-    protocol_version TEXT NOT NULL DEFAULT '2026-07-28',
+    protocol_version TEXT NOT NULL DEFAULT '',
     gateway_tool_name TEXT NOT NULL,
     backend_id TEXT NOT NULL,
     original_tool_name TEXT NOT NULL,
@@ -195,13 +188,17 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    // Idempotent column migrations for existing databases
     let backend_cols: Vec<(i64, String)> =
         sqlx::query_as("SELECT cid, name FROM pragma_table_info('mcp_backends')")
             .fetch_all(pool)
             .await?;
     if !backend_cols.iter().any(|(_, name)| name == "custom_headers_encrypted") {
         sqlx::query("ALTER TABLE mcp_backends ADD COLUMN custom_headers_encrypted TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+    if !backend_cols.iter().any(|(_, name)| name == "negotiated_protocol") {
+        sqlx::query("ALTER TABLE mcp_backends ADD COLUMN negotiated_protocol TEXT NOT NULL DEFAULT ''")
             .execute(pool)
             .await?;
     }
@@ -216,47 +213,17 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
             .await?;
     }
 
-    sqlx::query(
-        "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (2, 'add_backend_custom_headers_and_task_archive', ?)",
-    )
-    .bind(&now)
-    .execute(pool)
-    .await?;
-
-    // Migration v3: switch gateway tool namespace separator from `__` to `_` for existing cached tools
-    sqlx::query(
-        "UPDATE mcp_tools
-         SET gateway_name = backend_id || '_' || SUBSTR(gateway_name, LENGTH(backend_id) + 3)
-         WHERE SUBSTR(gateway_name, 1, LENGTH(backend_id) + 2) = backend_id || '__'",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (3, 'switch_tool_namespace_sep_to_single_underscore', ?)",
-    )
-    .bind(&now)
-    .execute(pool)
-    .await?;
-
-    // Migration v4: remove legacy compat aliases created by earlier ID renames
-    let has_v4: Option<(i64,)> =
-        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 4")
-            .fetch_optional(pool)
-            .await?;
-    if has_v4.is_none() {
-        sqlx::query("DELETE FROM backend_aliases")
-            .execute(pool)
-            .await?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (4, 'clear_legacy_backend_aliases', ?)",
-        )
-        .bind(&now)
+    sqlx::query("DROP TABLE IF EXISTS backend_aliases")
         .execute(pool)
         .await?;
-    }
 
-    // Recover any tasks interrupted by an earlier server shutdown/crash so UI shows accurate 'unknown' status
+    sqlx::query(
+        "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (5, 'multi_protocol_negotiation_schema', ?)",
+    )
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
     sqlx::query(
         "UPDATE background_tasks
          SET status = 'unknown',

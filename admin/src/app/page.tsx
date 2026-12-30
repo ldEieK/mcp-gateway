@@ -203,7 +203,15 @@ export default function DashboardPage() {
   const defaultBaseOrigin =
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080"
   const mcpEndpointText = gw?.mcp_endpoint || `${defaultBaseOrigin}/mcp`
+  const mcpSseEndpointText = gw?.mcp_sse_endpoint || `${defaultBaseOrigin}/sse`
   const skillsEndpointText = gw?.skills_discovery_endpoint || `${defaultBaseOrigin}/api/public/skills`
+  const enabledProtocols = gw?.enabled_protocols || [
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+  ]
 
   return (
     <div className="pb-8">
@@ -225,10 +233,15 @@ export default function DashboardPage() {
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="space-y-1 min-w-0">
               <div className="flex items-center gap-2 flex-wrap min-h-[24px]">
-                <h2 className="text-base font-semibold text-white">统一对外协议入口</h2>
+                <h2 className="text-base font-semibold text-white">多协议自适应握手入口</h2>
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-mono">
-                  MCP {gw?.protocol_version || "2026-07-28"} Streamable HTTP
+                  已启用 {enabledProtocols.length} 套 MCP 协议握手
                 </span>
+                {gw && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 font-mono">
+                    活跃会话 {gw.active_mcp_sessions}
+                  </span>
+                )}
                 {!gw ? (
                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-[var(--text-muted)]">
                     安全状态同步中
@@ -248,28 +261,40 @@ export default function DashboardPage() {
                     <span>HTTPS / TLS 已启用</span>
                   </span>
                 )}
-                {(gw ? gw.legacy_compat : true) && (
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-[var(--text-tertiary)]">
-                    旧版协议兼容层已启用
-                  </span>
-                )}
               </div>
               <p className="text-xs text-[var(--text-muted)]">
-                管理 API 与 MCP 协议入口严格隔离；工具自动按 `&#123;backend_id&#125;_&#123;original_tool_name&#125;` 聚合分发
+                支持客户端按协议版本（{enabledProtocols.join(" / ")}）动态握手协商；同时提供 Streamable HTTP (`/mcp`) 与 HTTP+SSE (`/sse`) 双传输入口
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs">
-                <span className="text-[var(--text-muted)]">MCP:</span>
-                <span className="text-sky-300">{mcpEndpointText}</span>
+                <span className="text-[var(--text-muted)]">HTTP:</span>
+                <span className="text-sky-300 font-mono">{mcpEndpointText}</span>
                 <button
                   type="button"
                   onClick={() => copyEndpoint("mcp", mcpEndpointText)}
                   className="p-1 rounded hover:bg-white/10 text-white/70 hover:text-white"
-                  title="复制 MCP 入口"
+                  title="复制 Streamable HTTP MCP 入口"
                 >
                   {copiedKey === "mcp" ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/30 border border-white/10 text-xs">
+                <span className="text-[var(--text-muted)]">SSE:</span>
+                <span className="text-purple-300 font-mono">{mcpSseEndpointText}</span>
+                <button
+                  type="button"
+                  onClick={() => copyEndpoint("sse", mcpSseEndpointText)}
+                  className="p-1 rounded hover:bg-white/10 text-white/70 hover:text-white"
+                  title="复制 2024-11-05 HTTP+SSE 入口"
+                >
+                  {copiedKey === "sse" ? (
                     <Check className="w-3.5 h-3.5 text-emerald-400" />
                   ) : (
                     <Copy className="w-3.5 h-3.5" />

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -20,17 +21,10 @@ use crate::{
         },
     },
     domain::{AggregatedTool, McpBackend, ToolCallLog},
+    protocol::{DownstreamSession, DownstreamTransportMode, McpProtocol},
     service::tasks,
     state::AppState,
 };
-
-pub const SUPPORTED_MCP_VERSIONS: &[&str] = &[
-    "2026-07-28",
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertBackendInput {
@@ -40,7 +34,7 @@ pub struct UpsertBackendInput {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// "http" | "stdio"
+    /// "http" | "sse" | "stdio"
     pub transport_type: String,
     #[serde(default)]
     pub endpoint_url: String,
@@ -48,7 +42,6 @@ pub struct UpsertBackendInput {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional header value (e.g. "Bearer xxx"); empty keeps existing on update unless clear_auth=true
     #[serde(default)]
     pub auth_header: String,
     #[serde(default)]
@@ -61,7 +54,8 @@ pub struct UpsertBackendInput {
     pub env_vars: HashMap<String, String>,
     #[serde(default)]
     pub clear_env: bool,
-    #[serde(default = "default_proto_ver")]
+    /// "auto" (recommended) or an explicit protocol revision
+    #[serde(default = "default_proto_mode")]
     pub protocol_version: String,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: i64,
@@ -73,8 +67,8 @@ pub struct UpsertBackendInput {
     pub enabled: bool,
 }
 
-fn default_proto_ver() -> String {
-    "2026-07-28".to_string()
+fn default_proto_mode() -> String {
+    "auto".to_string()
 }
 fn default_timeout_ms() -> i64 {
     30_000
@@ -87,6 +81,20 @@ fn default_concurrency() -> i64 {
 }
 fn default_true() -> bool {
     true
+}
+
+fn validate_backend_protocol_mode(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_string());
+    }
+    if let Some(p) = McpProtocol::parse(trimmed) {
+        return Ok(p.as_str().to_string());
+    }
+    Err(AppError::BadRequest(format!(
+        "无效的后端 MCP 协议配置 `{trimmed}`：支持 `auto` 或 {}",
+        McpProtocol::ALL_STRS.join(" / ")
+    )))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,7 +110,6 @@ pub struct BackendImpactPreview {
     pub display_name: String,
     pub affected_tool_count: usize,
     pub affected_gateway_tools: Vec<String>,
-    pub active_aliases: Vec<String>,
     pub renamed_preview: Vec<RenamedToolMapping>,
     pub warning: String,
 }
@@ -122,16 +129,6 @@ pub async fn list_backends(state: &AppState) -> Result<Vec<McpBackend>> {
     )
     .fetch_all(&state.storage.pool)
     .await?;
-
-    let alias_rows = sqlx::query("SELECT old_backend_id, target_backend_id FROM backend_aliases")
-        .fetch_all(&state.storage.pool)
-        .await?;
-    let mut alias_map: HashMap<String, Vec<String>> = HashMap::new();
-    for ar in alias_rows {
-        let old_id: String = ar.try_get("old_backend_id")?;
-        let target: String = ar.try_get("target_backend_id")?;
-        alias_map.entry(target).or_default().push(old_id);
-    }
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
@@ -180,6 +177,9 @@ pub async fn list_backends(state: &AppState) -> Result<Vec<McpBackend>> {
             has_env_secrets: !env_enc.is_empty(),
             custom_header_keys,
             protocol_version: r.try_get("protocol_version")?,
+            negotiated_protocol: r
+                .try_get::<String, _>("negotiated_protocol")
+                .unwrap_or_default(),
             timeout_ms: r.try_get("timeout_ms")?,
             max_retries: r.try_get("max_retries")?,
             concurrency_limit: r.try_get("concurrency_limit")?,
@@ -189,7 +189,6 @@ pub async fn list_backends(state: &AppState) -> Result<Vec<McpBackend>> {
             last_synced_at: r.try_get("last_synced_at")?,
             last_error: r.try_get("last_error")?,
             tool_count: r.try_get("tool_count")?,
-            alias_from: alias_map.remove(&backend_id).unwrap_or_default(),
             created_at: r.try_get("created_at")?,
             updated_at: r.try_get("updated_at")?,
             backend_id,
@@ -208,14 +207,15 @@ pub async fn upsert_backend(
         return Err(AppError::BadRequest("请填写后端显示名称".to_string()));
     }
     let transport = input.transport_type.trim().to_ascii_lowercase();
-    if transport != "http" && transport != "stdio" {
+    if !matches!(transport.as_str(), "http" | "sse" | "stdio") {
         return Err(AppError::BadRequest(
-            "连接方式仅支持 http（远程 Streamable HTTP MCP）或 stdio（本地进程 MCP）".to_string(),
+            "连接方式仅支持 http（Streamable HTTP）、sse（HTTP+SSE）或 stdio（本地进程）"
+                .to_string(),
         ));
     }
-    if transport == "http" && input.endpoint_url.trim().is_empty() {
+    if matches!(transport.as_str(), "http" | "sse") && input.endpoint_url.trim().is_empty() {
         return Err(AppError::BadRequest(
-            "HTTP MCP 后端必须填写 Endpoint URL（例如 http://127.0.0.1:3001/mcp）".to_string(),
+            "HTTP / SSE MCP 后端必须填写 Endpoint URL（例如 http://127.0.0.1:3001/mcp 或 http://127.0.0.1:3001/sse）".to_string(),
         ));
     }
     if transport == "stdio" && input.command.trim().is_empty() {
@@ -223,6 +223,8 @@ pub async fn upsert_backend(
             "stdio MCP 后端必须填写启动命令（例如 npx 或 python3）".to_string(),
         ));
     }
+
+    let proto_mode = validate_backend_protocol_mode(&input.protocol_version)?;
 
     let existing = sqlx::query(
         "SELECT auth_header_encrypted, custom_headers_encrypted, env_encrypted FROM mcp_backends WHERE backend_id = ?",
@@ -238,20 +240,6 @@ pub async fn upsert_backend(
     }
     if !is_create && existing.is_none() {
         return Err(AppError::NotFound(format!("后端 `{backend_id}` 不存在")));
-    }
-
-    // Check collision against active alias names
-    let alias_hit: Option<(String,)> =
-        sqlx::query_as("SELECT target_backend_id FROM backend_aliases WHERE old_backend_id = ?")
-            .bind(&backend_id)
-            .fetch_optional(&state.storage.pool)
-            .await?;
-    if let Some((target,)) = alias_hit {
-        if target != backend_id {
-            return Err(AppError::Conflict(format!(
-                "`{backend_id}` 当前正作为后端 `{target}` 的兼容迁移别名使用"
-            )));
-        }
     }
 
     let (prev_auth, prev_headers, prev_env) = match existing {
@@ -326,9 +314,9 @@ pub async fn upsert_backend(
         "INSERT INTO mcp_backends (
             backend_id, display_name, description, tags_json, transport_type,
             endpoint_url, command, args_json, env_encrypted, auth_header_encrypted, custom_headers_encrypted,
-            protocol_version, timeout_ms, max_retries, concurrency_limit,
+            protocol_version, negotiated_protocol, timeout_ms, max_retries, concurrency_limit,
             enabled, health_status, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', '', ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'unknown', '', ?, ?)
          ON CONFLICT(backend_id) DO UPDATE SET
             display_name = excluded.display_name,
             description = excluded.description,
@@ -358,7 +346,7 @@ pub async fn upsert_backend(
     .bind(&env_enc)
     .bind(&auth_enc)
     .bind(&headers_enc)
-    .bind(input.protocol_version.trim())
+    .bind(&proto_mode)
     .bind(timeout_ms)
     .bind(max_retries)
     .bind(concurrency)
@@ -369,6 +357,8 @@ pub async fn upsert_backend(
     .await?;
 
     state.refresh_backend_semaphore(&backend_id, concurrency as usize);
+    state.invalidate_downstream_session(&backend_id);
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
 
     let all = list_backends(state).await.map_err(AppError::Internal)?;
     all.into_iter()
@@ -381,12 +371,11 @@ pub async fn preview_backend_impact(
     backend_id: &str,
     new_backend_id: Option<&str>,
 ) -> AppResult<BackendImpactPreview> {
-    let backend_row =
-        sqlx::query("SELECT display_name FROM mcp_backends WHERE backend_id = ?")
-            .bind(backend_id)
-            .fetch_optional(&state.storage.pool)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("后端 `{backend_id}` 不存在")))?;
+    let backend_row = sqlx::query("SELECT display_name FROM mcp_backends WHERE backend_id = ?")
+        .bind(backend_id)
+        .fetch_optional(&state.storage.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("后端 `{backend_id}` 不存在")))?;
     let display_name: String = backend_row.try_get("display_name")?;
 
     let tool_rows = sqlx::query(
@@ -395,16 +384,6 @@ pub async fn preview_backend_impact(
     .bind(backend_id)
     .fetch_all(&state.storage.pool)
     .await?;
-
-    let alias_rows =
-        sqlx::query("SELECT old_backend_id FROM backend_aliases WHERE target_backend_id = ?")
-            .bind(backend_id)
-            .fetch_all(&state.storage.pool)
-            .await?;
-    let active_aliases: Vec<String> = alias_rows
-        .into_iter()
-        .filter_map(|r| r.try_get::<String, _>("old_backend_id").ok())
-        .collect();
 
     let mut affected_gateway_tools = Vec::with_capacity(tool_rows.len());
     let mut renamed_preview = Vec::new();
@@ -427,15 +406,14 @@ pub async fn preview_backend_impact(
 
     let warning = if let Some(nid) = validated_new {
         format!(
-            "将后端 ID 从 `{backend_id}` 变更为 `{nid}` 会影响 {} 个对外 MCP 工具前缀。建议勾选保留旧前缀兼容别名，避免现有客户端配置突然失效。",
+            "将后端 ID 从 `{backend_id}` 变更为 `{nid}` 会直接更新 {} 个对外 MCP 工具前缀，已连接客户端将收到 `notifications/tools/list_changed` 通知。",
             affected_gateway_tools.len()
         )
     } else {
         format!(
-            "删除后端 `{backend_id}`（{}）将移除 {} 个聚合工具（及 {} 个兼容别名），所有绑定该前缀的客户端调用将立即返回工具不存在。",
+            "删除后端 `{backend_id}`（{}）将移除 {} 个聚合工具，所有绑定该前缀的客户端调用将立即返回工具不存在。",
             display_name,
-            affected_gateway_tools.len(),
-            active_aliases.len()
+            affected_gateway_tools.len()
         )
     };
 
@@ -444,7 +422,6 @@ pub async fn preview_backend_impact(
         display_name,
         affected_tool_count: affected_gateway_tools.len(),
         affected_gateway_tools,
-        active_aliases,
         renamed_preview,
         warning,
     })
@@ -454,7 +431,6 @@ pub async fn migrate_backend_id(
     state: &AppState,
     old_id: &str,
     new_id_raw: &str,
-    keep_compat_alias: bool,
 ) -> AppResult<McpBackend> {
     let new_id = validate_backend_id(new_id_raw)?;
     if old_id == new_id {
@@ -483,10 +459,10 @@ pub async fn migrate_backend_id(
         "INSERT INTO mcp_backends (
             backend_id, display_name, description, tags_json, transport_type,
             endpoint_url, command, args_json, env_encrypted, auth_header_encrypted, custom_headers_encrypted,
-            protocol_version, timeout_ms, max_retries, concurrency_limit,
+            protocol_version, negotiated_protocol, timeout_ms, max_retries, concurrency_limit,
             enabled, health_status, last_connected_at, last_synced_at, last_error,
             created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&new_id)
     .bind(row.try_get::<String, _>("display_name")?)
@@ -498,8 +474,15 @@ pub async fn migrate_backend_id(
     .bind(row.try_get::<String, _>("args_json")?)
     .bind(row.try_get::<String, _>("env_encrypted")?)
     .bind(row.try_get::<String, _>("auth_header_encrypted")?)
-    .bind(row.try_get::<String, _>("custom_headers_encrypted").unwrap_or_default())
+    .bind(
+        row.try_get::<String, _>("custom_headers_encrypted")
+            .unwrap_or_default(),
+    )
     .bind(row.try_get::<String, _>("protocol_version")?)
+    .bind(
+        row.try_get::<String, _>("negotiated_protocol")
+            .unwrap_or_default(),
+    )
     .bind(row.try_get::<i64, _>("timeout_ms")?)
     .bind(row.try_get::<i64, _>("max_retries")?)
     .bind(row.try_get::<i64, _>("concurrency_limit")?)
@@ -513,10 +496,12 @@ pub async fn migrate_backend_id(
     .execute(&mut *tx)
     .await?;
 
-    let tools = sqlx::query("SELECT id, original_name, description, input_schema_json, enabled, synced_at FROM mcp_tools WHERE backend_id = ?")
-        .bind(old_id)
-        .fetch_all(&mut *tx)
-        .await?;
+    let tools = sqlx::query(
+        "SELECT original_name, description, input_schema_json, enabled, synced_at FROM mcp_tools WHERE backend_id = ?",
+    )
+    .bind(old_id)
+    .fetch_all(&mut *tx)
+    .await?;
 
     for t in tools {
         let orig: String = t.try_get("original_name")?;
@@ -537,41 +522,16 @@ pub async fn migrate_backend_id(
         .await?;
     }
 
-    sqlx::query("UPDATE backend_aliases SET target_backend_id = ? WHERE target_backend_id = ?")
-        .bind(&new_id)
-        .bind(old_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query("DELETE FROM backend_aliases WHERE old_backend_id = ?")
-        .bind(&new_id)
-        .execute(&mut *tx)
-        .await?;
-
     sqlx::query("DELETE FROM mcp_backends WHERE backend_id = ?")
         .bind(old_id)
         .execute(&mut *tx)
         .await?;
 
-    if keep_compat_alias {
-        sqlx::query(
-            "INSERT OR REPLACE INTO backend_aliases (old_backend_id, target_backend_id, expires_at, created_at)
-             VALUES (?, ?, NULL, ?)",
-        )
-        .bind(old_id)
-        .bind(&new_id)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-    } else {
-        sqlx::query("DELETE FROM backend_aliases WHERE target_backend_id = ? OR old_backend_id = ?")
-            .bind(&new_id)
-            .bind(old_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-
     tx.commit().await?;
+
+    state.backend_semaphores.remove(old_id);
+    state.invalidate_downstream_session(old_id);
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
 
     let all = list_backends(state).await.map_err(AppError::Internal)?;
     all.into_iter()
@@ -588,6 +548,8 @@ pub async fn delete_backend(state: &AppState, backend_id: &str) -> AppResult<()>
         return Err(AppError::NotFound(format!("后端 `{backend_id}` 不存在")));
     }
     state.backend_semaphores.remove(backend_id);
+    state.invalidate_downstream_session(backend_id);
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
     Ok(())
 }
 
@@ -629,8 +591,6 @@ pub async fn list_aggregated_tools(
     Ok(out)
 }
 
-/// Spawns a persistent background task that tests connection to a backend and syncs its tool list,
-/// verifying normalized tool-name collisions before committing.
 pub async fn spawn_backend_sync_task(
     state: &AppState,
     backend_id: &str,
@@ -647,7 +607,7 @@ pub async fn spawn_backend_sync_task(
         "backend_sync",
         backend_id,
         &format!("MCP 后端 · {display_name}"),
-        "准备探测后端连接并同步工具清单",
+        "准备探测后端连接、协商 MCP 协议版本并同步工具清单",
         true,
         true,
         &json!({ "backend_id": backend_id }),
@@ -672,17 +632,17 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
         task_id,
         "running",
         "connecting",
-        "正在协商 MCP 协议并测试后端连通性...",
+        "正在执行下游 MCP 协议握手与版本协商...",
         None,
         0,
         0,
         backend_id,
-        Some("开始发起 MCP initialize 与 tools/list 请求"),
+        Some("开始发起下游 MCP 协议握手与 tools/list 请求"),
     )
     .await?;
 
     match discover_backend_tools_live(state, backend_id).await {
-        Ok((server_info, raw_tools)) => {
+        Ok((negotiated_proto, server_info, raw_tools)) => {
             if tasks::is_task_cancelled(state, task_id) {
                 return Ok(());
             }
@@ -692,28 +652,40 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
                 task_id,
                 "running",
                 "validating_namespace",
-                &format!("已发现 {} 个原始工具，正在校验命名空间冲突...", raw_tools.len()),
+                &format!(
+                    "协商协议 `{}` 成功，已发现 {} 个原始工具，正在校验命名空间冲突...",
+                    negotiated_proto.as_str(),
+                    raw_tools.len()
+                ),
                 None,
                 0,
                 raw_tools.len() as i64,
                 backend_id,
-                Some(&format!("远端服务标识：{server_info}")),
+                Some(&format!(
+                    "远端服务标识：{server_info} · 实际协商协议：{}",
+                    negotiated_proto.as_str()
+                )),
             )
             .await?;
 
-            // Detect normalized tool name collision within this backend!
             let mut seen_gateway_names: HashMap<String, String> = HashMap::new();
             for tool in &raw_tools {
                 let gw_name = build_gateway_tool_name(backend_id, &tool.name);
-                if let Some(prev_orig) = seen_gateway_names.insert(gw_name.clone(), tool.name.clone())
+                if let Some(prev_orig) =
+                    seen_gateway_names.insert(gw_name.clone(), tool.name.clone())
                 {
                     let err_msg = format!(
                         "规范化命名冲突：后端 `{backend_id}` 的原始工具 `{prev_orig}` 与 `{}` 规范化后均映射为 `{gw_name}`，已拒绝静默覆盖",
                         tool.name
                     );
                     mark_backend_health(state, backend_id, "degraded", &err_msg).await?;
-                    tasks::finish_task_failed(state, task_id, "工具命名空间冲突检测未通过", &err_msg)
-                        .await?;
+                    tasks::finish_task_failed(
+                        state,
+                        task_id,
+                        "工具命名空间冲突检测未通过",
+                        &err_msg,
+                    )
+                    .await?;
                     return Err(anyhow!(err_msg));
                 }
             }
@@ -750,7 +722,10 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
                 .bind(&tool.name)
                 .bind(&gw_name)
                 .bind(&tool.description)
-                .bind(serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".to_string()))
+                .bind(
+                    serde_json::to_string(&tool.input_schema)
+                        .unwrap_or_else(|_| "{}".to_string()),
+                )
                 .bind(&now)
                 .execute(&mut *tx)
                 .await?;
@@ -759,12 +734,14 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
             sqlx::query(
                 "UPDATE mcp_backends
                  SET health_status = 'healthy',
+                     negotiated_protocol = ?,
                      last_connected_at = ?,
                      last_synced_at = ?,
                      last_error = '',
                      updated_at = ?
                  WHERE backend_id = ?",
             )
+            .bind(negotiated_proto.as_str())
             .bind(&now)
             .bind(&now)
             .bind(&now)
@@ -773,13 +750,15 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
             .await?;
 
             tx.commit().await?;
+            state.broadcast_mcp_notification("notifications/tools/list_changed");
 
             tasks::finish_task_succeeded(
                 state,
                 task_id,
                 &format!(
-                    "连接正常（{}），成功同步 {} 个工具至前缀 `{}_*`",
+                    "握手成功（{} · 协议 {}），已同步 {} 个工具至前缀 `{}_*`",
                     server_info,
+                    negotiated_proto.as_str(),
                     raw_tools.len(),
                     backend_id
                 ),
@@ -789,8 +768,9 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
         }
         Err(e) => {
             let err_str = e.to_string();
+            state.invalidate_downstream_session(backend_id);
             mark_backend_health(state, backend_id, "offline", &err_str).await?;
-            tasks::finish_task_failed(state, task_id, "后端连接或工具发现失败", &err_str).await?;
+            tasks::finish_task_failed(state, task_id, "后端握手或工具发现失败", &err_str).await?;
             Err(e)
         }
     }
@@ -815,7 +795,7 @@ async fn mark_backend_health(
     Ok(())
 }
 
-#[allow(dead_code)]
+#[derive(Clone)]
 struct BackendConnConfig {
     backend_id: String,
     transport_type: String,
@@ -827,8 +807,21 @@ struct BackendConnConfig {
     env_vars: HashMap<String, String>,
     protocol_version: String,
     timeout_ms: u64,
+    max_retries: usize,
     concurrency_limit: usize,
     enabled: bool,
+}
+
+impl BackendConnConfig {
+    /// Returns the preferred protocol version to propose in `initialize` params.
+    fn proposed_init_protocol(&self) -> McpProtocol {
+        McpProtocol::parse(&self.protocol_version).unwrap_or(McpProtocol::V2025_11_25)
+    }
+
+    fn is_auto_protocol(&self) -> bool {
+        self.protocol_version.trim().is_empty()
+            || self.protocol_version.trim().eq_ignore_ascii_case("auto")
+    }
 }
 
 async fn load_backend_conn_config(state: &AppState, backend_id: &str) -> Result<BackendConnConfig> {
@@ -849,7 +842,11 @@ async fn load_backend_conn_config(state: &AppState, backend_id: &str) -> Result<
     let custom_headers: HashMap<String, String> = if headers_enc.is_empty() {
         HashMap::new()
     } else {
-        let plain = state.storage.crypto.decrypt_str(&headers_enc).unwrap_or_default();
+        let plain = state
+            .storage
+            .crypto
+            .decrypt_str(&headers_enc)
+            .unwrap_or_default();
         serde_json::from_str(&plain).unwrap_or_default()
     };
     let env_vars: HashMap<String, String> = if env_enc.is_empty() {
@@ -870,6 +867,7 @@ async fn load_backend_conn_config(state: &AppState, backend_id: &str) -> Result<
         env_vars,
         protocol_version: row.try_get("protocol_version")?,
         timeout_ms: (row.try_get::<i64, _>("timeout_ms")?.max(1000)) as u64,
+        max_retries: (row.try_get::<i64, _>("max_retries")?.clamp(0, 5)) as usize,
         concurrency_limit: (row.try_get::<i64, _>("concurrency_limit")?.max(1)) as usize,
         enabled: row.try_get::<i64, _>("enabled")? != 0,
     })
@@ -880,6 +878,7 @@ pub struct TestBackendResult {
     pub ok: bool,
     pub latency_ms: u64,
     pub protocol_version: String,
+    pub negotiated_protocol: String,
     pub server_info: String,
     pub tool_count: usize,
     pub sample_tools: Vec<String>,
@@ -891,19 +890,21 @@ pub async fn test_backend_connection(
     input: UpsertBackendInput,
 ) -> AppResult<TestBackendResult> {
     let transport = input.transport_type.trim().to_ascii_lowercase();
-    if transport != "http" && transport != "stdio" {
+    if !matches!(transport.as_str(), "http" | "sse" | "stdio") {
         return Err(AppError::BadRequest(
-            "连接方式仅支持 http 或 stdio".to_string(),
+            "连接方式仅支持 http、sse 或 stdio".to_string(),
         ));
     }
-    if transport == "http" && input.endpoint_url.trim().is_empty() {
-        return Err(AppError::BadRequest("请先填写 HTTP MCP Endpoint URL".to_string()));
+    if matches!(transport.as_str(), "http" | "sse") && input.endpoint_url.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "请先填写 HTTP / SSE MCP Endpoint URL".to_string(),
+        ));
     }
     if transport == "stdio" && input.command.trim().is_empty() {
         return Err(AppError::BadRequest("请先填写 stdio 启动命令".to_string()));
     }
+    let proto_mode = validate_backend_protocol_mode(&input.protocol_version)?;
 
-    // If editing an existing backend and secrets were left blank, reuse stored encrypted headers/env
     let mut auth_header = input.auth_header.trim().to_string();
     let mut custom_headers: HashMap<String, String> = input
         .custom_headers
@@ -921,7 +922,11 @@ pub async fn test_backend_connection(
     let mut env_vars = input.env_vars.clone();
 
     let bid = input.backend_id.trim();
-    if !bid.is_empty() && !input.clear_custom_headers && custom_headers.is_empty() && auth_header.is_empty() {
+    if !bid.is_empty()
+        && !input.clear_custom_headers
+        && custom_headers.is_empty()
+        && auth_header.is_empty()
+    {
         if let Ok(existing) = load_backend_conn_config(state, bid).await {
             if !input.clear_auth {
                 auth_header = existing.auth_header;
@@ -934,7 +939,11 @@ pub async fn test_backend_connection(
     }
 
     let cfg = BackendConnConfig {
-        backend_id: if bid.is_empty() { "preview".to_string() } else { bid.to_string() },
+        backend_id: if bid.is_empty() {
+            "__preview__".to_string()
+        } else {
+            bid.to_string()
+        },
         transport_type: transport,
         endpoint_url: input.endpoint_url.trim().to_string(),
         command: input.command.trim().to_string(),
@@ -942,25 +951,23 @@ pub async fn test_backend_connection(
         auth_header,
         custom_headers,
         env_vars,
-        protocol_version: input.protocol_version.trim().to_string(),
+        protocol_version: proto_mode.clone(),
         timeout_ms: input.timeout_ms.clamp(1000, 60_000) as u64,
+        max_retries: input.max_retries.clamp(0, 5) as usize,
         concurrency_limit: input.concurrency_limit.clamp(1, 256) as usize,
         enabled: true,
     };
 
     let started = Instant::now();
-    let outcome = if cfg.transport_type == "stdio" {
-        discover_stdio_backend(&cfg).await
-    } else {
-        discover_http_backend(state, &cfg).await
-    };
+    let outcome = discover_tools_for_config(state, &cfg, false).await;
     let latency_ms = started.elapsed().as_millis() as u64;
 
     match outcome {
-        Ok((server_info, tools)) => Ok(TestBackendResult {
+        Ok((negotiated, server_info, tools)) => Ok(TestBackendResult {
             ok: true,
             latency_ms,
-            protocol_version: cfg.protocol_version,
+            protocol_version: proto_mode,
+            negotiated_protocol: negotiated.as_str().to_string(),
             server_info,
             tool_count: tools.len(),
             sample_tools: tools.iter().take(8).map(|t| t.name.clone()).collect(),
@@ -969,7 +976,8 @@ pub async fn test_backend_connection(
         Err(err) => Ok(TestBackendResult {
             ok: false,
             latency_ms,
-            protocol_version: cfg.protocol_version,
+            protocol_version: proto_mode,
+            negotiated_protocol: String::new(),
             server_info: String::new(),
             tool_count: 0,
             sample_tools: Vec::new(),
@@ -981,56 +989,278 @@ pub async fn test_backend_connection(
 pub async fn discover_backend_tools_live(
     state: &AppState,
     backend_id: &str,
-) -> Result<(String, Vec<DiscoveredRawTool>)> {
+) -> Result<(McpProtocol, String, Vec<DiscoveredRawTool>)> {
     let cfg = load_backend_conn_config(state, backend_id).await?;
-    if cfg.transport_type == "stdio" {
-        discover_stdio_backend(&cfg).await
-    } else {
-        discover_http_backend(state, &cfg).await
+    discover_tools_for_config(state, &cfg, true).await
+}
+
+async fn discover_tools_for_config(
+    state: &AppState,
+    cfg: &BackendConnConfig,
+    cache_session: bool,
+) -> Result<(McpProtocol, String, Vec<DiscoveredRawTool>)> {
+    match cfg.transport_type.as_str() {
+        "stdio" => discover_stdio_backend(cfg).await,
+        "sse" => discover_classic_sse_backend(state, cfg, cache_session).await,
+        _ => discover_http_or_fallback_sse_backend(state, cfg, cache_session).await,
     }
 }
 
-async fn discover_http_backend(
+fn parse_negotiated_protocol_from_result(
+    result_val: &Value,
+    fallback: McpProtocol,
+    strict_pinned: Option<McpProtocol>,
+) -> Result<McpProtocol> {
+    if let Some(ver_str) = result_val
+        .pointer("/result/protocolVersion")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(parsed) = McpProtocol::parse(ver_str) else {
+            return Err(anyhow!(
+                "下游服务端返回了未知的 MCP 协议版本 `{ver_str}`（支持版本: {}）",
+                McpProtocol::ALL_STRS.join(", ")
+            ));
+        };
+        if let Some(pinned) = strict_pinned {
+            if parsed != pinned {
+                return Err(anyhow!(
+                    "下游服务端返回协议 `{}` 与当前后端固定要求的协议 `{}` 不匹配（可将后端协议切换为 `auto` 自动协商）",
+                    parsed.as_str(),
+                    pinned.as_str()
+                ));
+            }
+        }
+        return Ok(parsed);
+    }
+    Ok(strict_pinned.unwrap_or(fallback))
+}
+
+fn extract_server_info_label(init_val: &Value, default_label: &str) -> String {
+    init_val
+        .pointer("/result/serverInfo/name")
+        .or_else(|| init_val.pointer("/result/_meta/io.modelcontextprotocol~1serverInfo/name"))
+        .and_then(|v| v.as_str())
+        .map(|name| {
+            let ver = init_val
+                .pointer("/result/serverInfo/version")
+                .or_else(|| {
+                    init_val.pointer("/result/_meta/io.modelcontextprotocol~1serverInfo/version")
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            format!("{name}@{ver}")
+        })
+        .unwrap_or_else(|| default_label.to_string())
+}
+
+fn parse_tools_array(list_val: &Value) -> Vec<DiscoveredRawTool> {
+    let mut out = Vec::new();
+    if let Some(arr) = list_val.pointer("/result/tools").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                out.push(DiscoveredRawTool {
+                    name: name.to_string(),
+                    description: item
+                        .get("description")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    input_schema: item
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Performs full downstream Streamable HTTP negotiation:
+/// - Supports stateless `2026-07-28` (`server/discover`) AND stateful `initialize` (`2024-11-05` ~ `2026-07-28`).
+/// - Does NOT send a premature `MCP-Protocol-Version` header on `initialize` in `auto` mode so strict servers negotiate cleanly.
+/// - Reads `result.protocolVersion` + `Mcp-Session-Id` returned by downstream, sends `notifications/initialized`, and caches the session.
+/// - Automatically falls back to Classic `HTTP+SSE` (`GET /sse`) when `auto` mode hits a `405 Method Not Allowed` or SSE-only endpoint.
+async fn establish_http_downstream_session(
     state: &AppState,
     cfg: &BackendConnConfig,
-) -> Result<(String, Vec<DiscoveredRawTool>)> {
+    cache_session: bool,
+) -> Result<DownstreamSession> {
+    let pinned = if cfg.is_auto_protocol() {
+        None
+    } else {
+        McpProtocol::parse(&cfg.protocol_version)
+    };
+
+    // If explicitly pinned to 2026-07-28, try stateless `server/discover` first, then fall back to `initialize`
+    if pinned == Some(McpProtocol::V2026_07_28) {
+        let discover_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {}
+        });
+        if let Ok((disc_val, sid, _)) = send_http_jsonrpc(
+            state,
+            cfg,
+            &discover_req,
+            None,
+            Some(McpProtocol::V2026_07_28),
+        )
+        .await
+        {
+            if disc_val.get("result").is_some() && disc_val.get("error").is_none() {
+                let sess = DownstreamSession {
+                    backend_id: cfg.backend_id.clone(),
+                    transport_mode: DownstreamTransportMode::StreamableHttp,
+                    negotiated_protocol: McpProtocol::V2026_07_28,
+                    session_id: sid.clone(),
+                    stateless: sid.is_none(),
+                    server_info: extract_server_info_label(&disc_val, "http-mcp-2026"),
+                    established_at: Utc::now().timestamp(),
+                };
+                if cache_session && cfg.backend_id != "__preview__" {
+                    state
+                        .downstream_sessions
+                        .insert(cfg.backend_id.clone(), sess.clone());
+                }
+                return Ok(sess);
+            }
+        }
+    }
+
+    let proposed = pinned.unwrap_or_else(|| cfg.proposed_init_protocol());
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": cfg.protocol_version,
+            "protocolVersion": proposed.as_str(),
             "capabilities": {},
             "clientInfo": {
                 "name": "mcp-gateway",
-                "version": "0.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         }
     });
 
-    let (init_val, session_id) = send_http_jsonrpc(state, cfg, &init_req, None).await?;
-    if let Some(err) = init_val.get("error") {
-        return Err(anyhow!("后端 initialize 返回错误: {}", err));
+    // Per MCP Streamable HTTP spec, `initialize` itself does not require `MCP-Protocol-Version` header
+    let init_attempt = send_http_jsonrpc(state, cfg, &init_req, None, pinned).await;
+
+    match init_attempt {
+        Ok((init_val, session_id, _)) => {
+            if let Some(err) = init_val.get("error") {
+                let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                // Stateless-only 2026-07-28 downstream that disabled `initialize` in favor of `server/discover`
+                if cfg.is_auto_protocol() && code == -32601 {
+                    let discover_req = json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "server/discover",
+                        "params": {}
+                    });
+                    let (disc_val, sid, _) = send_http_jsonrpc(
+                        state,
+                        cfg,
+                        &discover_req,
+                        None,
+                        Some(McpProtocol::V2026_07_28),
+                    )
+                    .await?;
+                    if disc_val.get("result").is_some() {
+                        let sess = DownstreamSession {
+                            backend_id: cfg.backend_id.clone(),
+                            transport_mode: DownstreamTransportMode::StreamableHttp,
+                            negotiated_protocol: McpProtocol::V2026_07_28,
+                            session_id: sid.clone(),
+                            stateless: sid.is_none(),
+                            server_info: extract_server_info_label(&disc_val, "http-mcp-2026"),
+                            established_at: Utc::now().timestamp(),
+                        };
+                        if cache_session && cfg.backend_id != "__preview__" {
+                            state
+                                .downstream_sessions
+                                .insert(cfg.backend_id.clone(), sess.clone());
+                        }
+                        return Ok(sess);
+                    }
+                }
+                return Err(anyhow!("下游后端 `initialize` 握手返回错误: {err}"));
+            }
+
+            let negotiated =
+                parse_negotiated_protocol_from_result(&init_val, proposed, pinned)?;
+            let server_info = extract_server_info_label(&init_val, "http-mcp-server");
+
+            // Complete 3-way MCP handshake with `notifications/initialized`
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            });
+            let _ = send_http_jsonrpc(
+                state,
+                cfg,
+                &notif,
+                session_id.as_deref(),
+                Some(negotiated),
+            )
+            .await;
+
+            let sess = DownstreamSession {
+                backend_id: cfg.backend_id.clone(),
+                transport_mode: DownstreamTransportMode::StreamableHttp,
+                negotiated_protocol: negotiated,
+                session_id,
+                stateless: false,
+                server_info,
+                established_at: Utc::now().timestamp(),
+            };
+            if cache_session && cfg.backend_id != "__preview__" {
+                state
+                    .downstream_sessions
+                    .insert(cfg.backend_id.clone(), sess.clone());
+            }
+            Ok(sess)
+        }
+        Err(http_err) => {
+            // In auto or 2024-11-05 mode, if POST fails (e.g. HTTP 405 on a `GET /sse` endpoint), probe Classic HTTP+SSE
+            if cfg.is_auto_protocol() || pinned == Some(McpProtocol::V2024_11_05) {
+                if let Ok((neg, info, _)) =
+                    run_classic_sse_exchange(state, cfg, None).await
+                {
+                    let sess = DownstreamSession {
+                        backend_id: cfg.backend_id.clone(),
+                        transport_mode: DownstreamTransportMode::ClassicHttpSse,
+                        negotiated_protocol: neg,
+                        session_id: None,
+                        stateless: false,
+                        server_info: info,
+                        established_at: Utc::now().timestamp(),
+                    };
+                    if cache_session && cfg.backend_id != "__preview__" {
+                        state
+                            .downstream_sessions
+                            .insert(cfg.backend_id.clone(), sess.clone());
+                    }
+                    return Ok(sess);
+                }
+            }
+            Err(http_err)
+        }
     }
+}
 
-    let server_info = init_val
-        .pointer("/result/serverInfo/name")
-        .and_then(|v| v.as_str())
-        .map(|name| {
-            let ver = init_val
-                .pointer("/result/serverInfo/version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            format!("{name}@{ver}")
-        })
-        .unwrap_or_else(|| "http-mcp-server".to_string());
-
-    // Best-effort initialized notification for legacy stateful servers
-    let notif = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let _ = send_http_jsonrpc(state, cfg, &notif, session_id.as_deref()).await;
+async fn discover_http_or_fallback_sse_backend(
+    state: &AppState,
+    cfg: &BackendConnConfig,
+    cache_session: bool,
+) -> Result<(McpProtocol, String, Vec<DiscoveredRawTool>)> {
+    let sess = establish_http_downstream_session(state, cfg, cache_session).await?;
+    if sess.transport_mode == DownstreamTransportMode::ClassicHttpSse {
+        return discover_classic_sse_backend(state, cfg, cache_session).await;
+    }
 
     let mut all_tools = Vec::new();
     let mut cursor: Option<String> = None;
@@ -1046,28 +1276,19 @@ async fn discover_http_backend(
             "method": "tools/list",
             "params": params
         });
-        let (list_val, _) = send_http_jsonrpc(state, cfg, &list_req, session_id.as_deref()).await?;
+        let (list_val, _, _) = send_http_jsonrpc(
+            state,
+            cfg,
+            &list_req,
+            sess.session_id.as_deref(),
+            Some(sess.negotiated_protocol),
+        )
+        .await?;
         if let Some(err) = list_val.get("error") {
-            return Err(anyhow!("后端 tools/list 返回错误: {}", err));
+            return Err(anyhow!("下游后端 `tools/list` 返回错误: {err}"));
         }
-        if let Some(arr) = list_val.pointer("/result/tools").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
-                    all_tools.push(DiscoveredRawTool {
-                        name: name.to_string(),
-                        description: item
-                            .get("description")
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        input_schema: item
-                            .get("inputSchema")
-                            .cloned()
-                            .unwrap_or_else(|| json!({"type":"object","properties":{}})),
-                    });
-                }
-            }
-        }
+        all_tools.extend(parse_tools_array(&list_val));
+
         cursor = list_val
             .pointer("/result/nextCursor")
             .and_then(|v| v.as_str())
@@ -1078,26 +1299,49 @@ async fn discover_http_backend(
         }
     }
 
-    Ok((server_info, all_tools))
+    Ok((sess.negotiated_protocol, sess.server_info, all_tools))
 }
 
-async fn send_http_jsonrpc(
+async fn discover_classic_sse_backend(
     state: &AppState,
     cfg: &BackendConnConfig,
-    payload: &Value,
-    session_id: Option<&str>,
-) -> Result<(Value, Option<String>)> {
-    let mut req = state
-        .http_client
-        .post(&cfg.endpoint_url)
-        .timeout(Duration::from_millis(cfg.timeout_ms))
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", &cfg.protocol_version);
-
-    if let Some(sid) = session_id {
-        req = req.header("Mcp-Session-Id", sid);
+    cache_session: bool,
+) -> Result<(McpProtocol, String, Vec<DiscoveredRawTool>)> {
+    let list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+    let (negotiated, server_info, resp_opt) =
+        run_classic_sse_exchange(state, cfg, Some((&list_req, 2))).await?;
+    let list_val = resp_opt.ok_or_else(|| anyhow!("SSE 下游未返回 `tools/list` 响应"))?;
+    if let Some(err) = list_val.get("error") {
+        return Err(anyhow!("SSE 下游 `tools/list` 错误: {err}"));
     }
+
+    if cache_session && cfg.backend_id != "__preview__" {
+        state.downstream_sessions.insert(
+            cfg.backend_id.clone(),
+            DownstreamSession {
+                backend_id: cfg.backend_id.clone(),
+                transport_mode: DownstreamTransportMode::ClassicHttpSse,
+                negotiated_protocol: negotiated,
+                session_id: None,
+                stateless: false,
+                server_info: server_info.clone(),
+                established_at: Utc::now().timestamp(),
+            },
+        );
+    }
+
+    Ok((negotiated, server_info, parse_tools_array(&list_val)))
+}
+
+fn apply_backend_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    cfg: &BackendConnConfig,
+) -> reqwest::RequestBuilder {
     let mut has_custom_auth = false;
     for (k, v) in &cfg.custom_headers {
         let key = k.trim();
@@ -1106,7 +1350,10 @@ async fn send_http_jsonrpc(
             continue;
         }
         let lower = key.to_ascii_lowercase();
-        if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding") {
+        if matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding"
+        ) {
             continue;
         }
         if lower == "authorization" {
@@ -1122,6 +1369,32 @@ async fn send_http_jsonrpc(
         };
         req = req.header("Authorization", header_val);
     }
+    req
+}
+
+async fn send_http_jsonrpc(
+    state: &AppState,
+    cfg: &BackendConnConfig,
+    payload: &Value,
+    session_id: Option<&str>,
+    protocol_header: Option<McpProtocol>,
+) -> Result<(Value, Option<String>, reqwest::StatusCode)> {
+    let mut req = state
+        .http_client
+        .post(&cfg.endpoint_url)
+        .timeout(Duration::from_millis(cfg.timeout_ms))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+
+    if let Some(proto) = protocol_header {
+        if proto.uses_protocol_version_header() {
+            req = req.header("MCP-Protocol-Version", proto.as_str());
+        }
+    }
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    req = apply_backend_auth_headers(req, cfg);
 
     let resp = req.json(payload).send().await?;
     let status = resp.status();
@@ -1129,11 +1402,12 @@ async fn send_http_jsonrpc(
         .headers()
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| session_id.map(|s| s.to_string()));
 
-    if status == reqwest::StatusCode::ACCEPTED {
-        return Ok((json!({"jsonrpc":"2.0","result":{}}), returned_session));
+    if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
+        return Ok((json!({"jsonrpc":"2.0","result":{}}), returned_session, status));
     }
 
     let content_type = resp
@@ -1142,9 +1416,9 @@ async fn send_http_jsonrpc(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let body_text = resp.text().await?;
 
     if !status.is_success() {
+        let body_text = resp.text().await.unwrap_or_default();
         return Err(anyhow!(
             "HTTP {} from {}: {}",
             status.as_u16(),
@@ -1153,29 +1427,289 @@ async fn send_http_jsonrpc(
         ));
     }
 
+    // Stream SSE response incrementally so long-lived Streamable HTTP SSE streams return as soon as matching JSON-RPC arrives
     if content_type.contains("text/event-stream") {
-        // Parse JSON-RPC message from SSE `data:` lines
-        for line in body_text.lines().rev() {
-            if let Some(data) = line.strip_prefix("data:") {
-                let trimmed = data.trim();
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let expected_id = payload.get("id").cloned();
+        let mut byte_stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut data_lines: Vec<String> = Vec::new();
+
+        let read_fut = async {
+            while let Some(chunk_res) = byte_stream.next().await {
+                let chunk = chunk_res?;
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(nl_pos) = buffer.find('\n') {
+                    let line = buffer[..nl_pos].trim_end_matches('\r').to_string();
+                    buffer.drain(..=nl_pos);
+
+                    if line.is_empty() {
+                        if !data_lines.is_empty() {
+                            let joined = data_lines.join("\n");
+                            data_lines.clear();
+                            if let Ok(val) = serde_json::from_str::<Value>(joined.trim()) {
+                                if val.get("result").is_some() || val.get("error").is_some() {
+                                    if expected_id.is_none()
+                                        || val.get("id") == expected_id.as_ref()
+                                    {
+                                        return Ok::<Value, anyhow::Error>(val);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data_lines.push(d.trim_start().to_string());
+                    }
+                }
+            }
+            if !data_lines.is_empty() {
+                let joined = data_lines.join("\n");
+                if let Ok(val) = serde_json::from_str::<Value>(joined.trim()) {
                     if val.get("result").is_some() || val.get("error").is_some() {
-                        return Ok((val, returned_session));
+                        return Ok(val);
+                    }
+                }
+            }
+            Err(anyhow!("SSE 响应流结束但未包含匹配的 JSON-RPC 响应"))
+        };
+
+        let val = tokio::time::timeout(Duration::from_millis(cfg.timeout_ms), read_fut)
+            .await
+            .map_err(|_| anyhow!("读取下游 SSE 响应流超时 ({} ms)", cfg.timeout_ms))??;
+        return Ok((val, returned_session, status));
+    }
+
+    let body_text = resp.text().await?;
+    let parsed: Value = serde_json::from_str(&body_text)
+        .map_err(|e| anyhow!("解析下游 JSON-RPC 响应失败: {e}"))?;
+    Ok((parsed, returned_session, status))
+}
+
+/// Full MCP 2024-11-05 Classic `HTTP+SSE` downstream client:
+/// Connects `GET /sse`, receives `event: endpoint`, negotiates `initialize` + `notifications/initialized`,
+/// and optionally executes a business RPC request over the established SSE channel.
+async fn run_classic_sse_exchange(
+    state: &AppState,
+    cfg: &BackendConnConfig,
+    followup_rpc: Option<(&Value, i64)>,
+) -> Result<(McpProtocol, String, Option<Value>)> {
+    let exchange_fut = async {
+        let base_url = reqwest::Url::parse(&cfg.endpoint_url)
+            .map_err(|e| anyhow!("无效的 Endpoint URL `{}`: {e}", cfg.endpoint_url))?;
+
+        let get_req = apply_backend_auth_headers(
+            state
+                .http_client
+                .get(base_url.clone())
+                .header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache"),
+            cfg,
+        );
+
+        let resp = get_req.send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "连接下游 SSE 端点 {} 返回 HTTP {}",
+                cfg.endpoint_url,
+                resp.status().as_u16()
+            ));
+        }
+
+        let mut byte_stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut cur_event = String::new();
+        let mut cur_data: Vec<String> = Vec::new();
+
+        // Helper macro-like closure via async state reading next SSE event
+        async fn next_sse_event<S>(
+            stream: &mut S,
+            buffer: &mut String,
+            cur_event: &mut String,
+            cur_data: &mut Vec<String>,
+        ) -> Result<Option<(String, String)>>
+        where
+            S: futures::Stream<Item = reqwest::Result<axum::body::Bytes>> + Unpin,
+        {
+            loop {
+                while let Some(nl_pos) = buffer.find('\n') {
+                    let line = buffer[..nl_pos].trim_end_matches('\r').to_string();
+                    buffer.drain(..=nl_pos);
+
+                    if line.is_empty() {
+                        if !cur_data.is_empty() || !cur_event.is_empty() {
+                            let ev = if cur_event.is_empty() {
+                                "message".to_string()
+                            } else {
+                                std::mem::take(cur_event)
+                            };
+                            let data = cur_data.join("\n");
+                            cur_data.clear();
+                            return Ok(Some((ev, data)));
+                        }
+                    } else if let Some(ev_name) = line.strip_prefix("event:") {
+                        *cur_event = ev_name.trim().to_string();
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        cur_data.push(d.trim_start().to_string());
+                    }
+                }
+
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    }
+                    Some(Err(e)) => return Err(anyhow!("读取下游 SSE 数据流错误: {e}")),
+                    None => return Ok(None),
+                }
+            }
+        }
+
+        // Step 1: Await `event: endpoint`
+        let mut post_url: Option<reqwest::Url> = None;
+        while let Some((ev, data)) =
+            next_sse_event(&mut byte_stream, &mut buffer, &mut cur_event, &mut cur_data).await?
+        {
+            if ev == "endpoint" {
+                let target = data.trim();
+                if !target.is_empty() {
+                    post_url = Some(base_url.join(target).map_err(|e| {
+                        anyhow!("解析下游 SSE endpoint `{target}` 失败: {e}")
+                    })?);
+                    break;
+                }
+            }
+        }
+        let post_url =
+            post_url.ok_or_else(|| anyhow!("下游 SSE 流未发送 `event: endpoint` 握手地址"))?;
+
+        let pinned = if cfg.is_auto_protocol() {
+            None
+        } else {
+            McpProtocol::parse(&cfg.protocol_version)
+        };
+        let proposed = pinned.unwrap_or(McpProtocol::V2024_11_05);
+
+        // Step 2: POST `initialize`
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": proposed.as_str(),
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "mcp-gateway",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        });
+
+        let init_post = apply_backend_auth_headers(
+            state
+                .http_client
+                .post(post_url.clone())
+                .header("Content-Type", "application/json"),
+            cfg,
+        )
+        .json(&init_req)
+        .send()
+        .await?;
+
+        if !init_post.status().is_success() {
+            return Err(anyhow!(
+                "向 SSE 消息端点发送 initialize 失败 (HTTP {})",
+                init_post.status().as_u16()
+            ));
+        }
+
+        let mut init_val: Option<Value> = None;
+        while let Some((ev, data)) =
+            next_sse_event(&mut byte_stream, &mut buffer, &mut cur_event, &mut cur_data).await?
+        {
+            if ev == "message" {
+                if let Ok(parsed) = serde_json::from_str::<Value>(data.trim()) {
+                    if parsed.get("id").and_then(|v| v.as_i64()) == Some(1) {
+                        init_val = Some(parsed);
+                        break;
                     }
                 }
             }
         }
-        return Err(anyhow!("SSE 流未包含有效的 JSON-RPC 响应"));
-    }
+        let init_val = init_val.ok_or_else(|| anyhow!("下游 SSE 流未返回 `initialize` 响应"))?;
+        if let Some(err) = init_val.get("error") {
+            return Err(anyhow!("下游 SSE `initialize` 返回错误: {err}"));
+        }
 
-    let parsed: Value = serde_json::from_str(&body_text)
-        .map_err(|e| anyhow!("解析后端 JSON-RPC 响应失败: {e}"))?;
-    Ok((parsed, returned_session))
+        let negotiated = parse_negotiated_protocol_from_result(&init_val, proposed, pinned)?;
+        let server_info = extract_server_info_label(&init_val, "sse-mcp-server");
+
+        // Step 3: POST `notifications/initialized`
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let _ = apply_backend_auth_headers(
+            state
+                .http_client
+                .post(post_url.clone())
+                .header("Content-Type", "application/json"),
+            cfg,
+        )
+        .json(&notif)
+        .send()
+        .await;
+
+        // Step 4: Optional follow-up RPC (`tools/list` or `tools/call`)
+        if let Some((rpc_payload, expected_id)) = followup_rpc {
+            let rpc_post = apply_backend_auth_headers(
+                state
+                    .http_client
+                    .post(post_url)
+                    .header("Content-Type", "application/json"),
+                cfg,
+            )
+            .json(rpc_payload)
+            .send()
+            .await?;
+
+            if !rpc_post.status().is_success() {
+                return Err(anyhow!(
+                    "向 SSE 消息端点发送请求失败 (HTTP {})",
+                    rpc_post.status().as_u16()
+                ));
+            }
+
+            while let Some((ev, data)) =
+                next_sse_event(&mut byte_stream, &mut buffer, &mut cur_event, &mut cur_data)
+                    .await?
+            {
+                if ev == "message" {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(data.trim()) {
+                        if parsed.get("id").and_then(|v| v.as_i64()) == Some(expected_id) {
+                            return Ok((negotiated, server_info, Some(parsed)));
+                        }
+                    }
+                }
+            }
+            return Err(anyhow!("下游 SSE 流提前关闭，未收到响应 id={expected_id}"));
+        }
+
+        Ok((negotiated, server_info, None))
+    };
+
+    tokio::time::timeout(Duration::from_millis(cfg.timeout_ms), exchange_fut)
+        .await
+        .map_err(|_| anyhow!("下游 HTTP+SSE 协议握手或调用超时 ({} ms)", cfg.timeout_ms))?
 }
 
 async fn discover_stdio_backend(
     cfg: &BackendConnConfig,
-) -> Result<(String, Vec<DiscoveredRawTool>)> {
+) -> Result<(McpProtocol, String, Vec<DiscoveredRawTool>)> {
+    let pinned = if cfg.is_auto_protocol() {
+        None
+    } else {
+        McpProtocol::parse(&cfg.protocol_version)
+    };
+    let proposed = pinned.unwrap_or_else(|| cfg.proposed_init_protocol());
+
     let responses = run_stdio_exchange(
         cfg,
         &[
@@ -1184,9 +1718,12 @@ async fn discover_stdio_backend(
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocolVersion": cfg.protocol_version,
+                    "protocolVersion": proposed.as_str(),
                     "capabilities": {},
-                    "clientInfo": { "name": "mcp-gateway", "version": "0.1.0" }
+                    "clientInfo": {
+                        "name": "mcp-gateway",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
             }),
             json!({
@@ -1206,41 +1743,22 @@ async fn discover_stdio_backend(
 
     let init_val = responses
         .get(&1)
-        .ok_or_else(|| anyhow!("stdio 后端未返回 initialize 响应"))?;
-    let server_info = init_val
-        .pointer("/result/serverInfo/name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("stdio-mcp-server")
-        .to_string();
+        .ok_or_else(|| anyhow!("stdio 后端未返回 `initialize` 响应"))?;
+    if let Some(err) = init_val.get("error") {
+        return Err(anyhow!("stdio `initialize` 错误: {err}"));
+    }
+
+    let negotiated = parse_negotiated_protocol_from_result(init_val, proposed, pinned)?;
+    let server_info = extract_server_info_label(init_val, "stdio-mcp-server");
 
     let list_val = responses
         .get(&2)
-        .ok_or_else(|| anyhow!("stdio 后端未返回 tools/list 响应"))?;
+        .ok_or_else(|| anyhow!("stdio 后端未返回 `tools/list` 响应"))?;
     if let Some(err) = list_val.get("error") {
-        return Err(anyhow!("stdio tools/list 错误: {err}"));
+        return Err(anyhow!("stdio `tools/list` 错误: {err}"));
     }
 
-    let mut tools = Vec::new();
-    if let Some(arr) = list_val.pointer("/result/tools").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
-                tools.push(DiscoveredRawTool {
-                    name: name.to_string(),
-                    description: item
-                        .get("description")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    input_schema: item
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type":"object","properties":{}})),
-                });
-            }
-        }
-    }
-
-    Ok((server_info, tools))
+    Ok((negotiated, server_info, parse_tools_array(list_val)))
 }
 
 async fn run_stdio_exchange(
@@ -1293,7 +1811,9 @@ async fn run_stdio_exchange(
         }
         let _ = child.kill().await;
         if !results.contains_key(&expect_last_id) {
-            return Err(anyhow!("stdio 进程提前退出，未收到响应 id={expect_last_id}"));
+            return Err(anyhow!(
+                "stdio 进程提前退出，未收到响应 id={expect_last_id}"
+            ));
         }
         Ok(results)
     };
@@ -1303,115 +1823,52 @@ async fn run_stdio_exchange(
         .map_err(|_| anyhow!("stdio MCP 交互超时 ({} ms)", cfg.timeout_ms))?
 }
 
-/// Resolves a gateway tool name (`{backend_id}_{tool_name}`, aliased `{old_id}_{tool_name}`, or legacy `__`)
-/// and invokes the target backend with fault isolation, concurrency control, timeout, and redacted logging.
+/// Resolves `{backend_id}_{tool_name}` directly in `mcp_tools` and forwards `tools/call`
+/// using the backend's negotiated protocol session.
 pub async fn route_and_call_tool(
     state: &AppState,
     gateway_tool_name: &str,
     arguments: &Value,
     request_id: &str,
     client_name: &str,
-    protocol_version: &str,
+    client_protocol_version: &str,
 ) -> Result<Value, (i32, String)> {
     let started = Instant::now();
 
-    // 1. Direct exact lookup in mcp_tools (unambiguous even when backend_id itself contains `_`)
-    let direct_row = sqlx::query(
+    let Some(row) = sqlx::query(
         "SELECT backend_id, original_name, enabled FROM mcp_tools WHERE gateway_name = ? LIMIT 1",
     )
     .bind(gateway_tool_name)
     .fetch_optional(&state.storage.pool)
     .await
-    .map_err(|e| (-32603, format!("查询工具定义失败: {e}")))?;
-
-    let (resolved_backend_id, original_tool_name) = if let Some(r) = direct_row {
-        let en: i64 = r.try_get("enabled").unwrap_or(1);
-        if en == 0 {
-            return Err((-32602, format!("工具 `{gateway_tool_name}` 已被管理员停用")));
+    .map_err(|e| (-32603, format!("查询工具定义失败: {e}")))?
+    else {
+        if split_gateway_tool_name(gateway_tool_name).is_none() {
+            return Err((
+                -32602,
+                format!(
+                    "无效的工具名 `{gateway_tool_name}`：缺少命名空间前缀（格式应为 `{{backend_id}}_{{tool_name}}`）"
+                ),
+            ));
         }
-        let bid: String = r.try_get("backend_id").map_err(|e| (-32603, e.to_string()))?;
-        let orig: String = r.try_get("original_name").map_err(|e| (-32603, e.to_string()))?;
-        (bid, orig)
-    } else {
-        // 2. Fallback: match migrated backend_aliases (longest old_backend_id first) or legacy `{backend_id}__{tool}`
-        let mut matched: Option<(String, String)> = None;
-
-        let aliases: Vec<(String, String)> = sqlx::query_as(
-            "SELECT old_backend_id, target_backend_id FROM backend_aliases ORDER BY LENGTH(old_backend_id) DESC",
-        )
-        .fetch_all(&state.storage.pool)
-        .await
-        .map_err(|e| (-32603, format!("查询别名路由表失败: {e}")))?;
-
-        for (old_id, target_id) in aliases {
-            let suffix_opt = gateway_tool_name
-                .strip_prefix(&format!("{old_id}__"))
-                .or_else(|| gateway_tool_name.strip_prefix(&format!("{old_id}_")));
-            if let Some(suffix) = suffix_opt {
-                if !suffix.is_empty() {
-                    let candidate = build_gateway_tool_name(&target_id, suffix);
-                    if let Some(r) = sqlx::query(
-                        "SELECT original_name, enabled FROM mcp_tools WHERE backend_id = ? AND gateway_name = ? LIMIT 1",
-                    )
-                    .bind(&target_id)
-                    .bind(&candidate)
-                    .fetch_optional(&state.storage.pool)
-                    .await
-                    .map_err(|e| (-32603, format!("查询工具定义失败: {e}")))?
-                    {
-                        let en: i64 = r.try_get("enabled").unwrap_or(1);
-                        if en == 0 {
-                            return Err((-32602, format!("工具 `{candidate}` 已被管理员停用")));
-                        }
-                        let orig: String = r.try_get("original_name").unwrap_or_else(|_| suffix.to_string());
-                        matched = Some((target_id, orig));
-                        break;
-                    }
-                }
-            }
-        }
-
-        if matched.is_none() {
-            if let Some((legacy_bid, legacy_suffix)) = gateway_tool_name.split_once("__") {
-                let candidate = build_gateway_tool_name(legacy_bid, legacy_suffix);
-                if let Some(r) = sqlx::query(
-                    "SELECT backend_id, original_name, enabled FROM mcp_tools WHERE backend_id = ? AND gateway_name = ? LIMIT 1",
-                )
-                .bind(legacy_bid)
-                .bind(&candidate)
-                .fetch_optional(&state.storage.pool)
-                .await
-                .map_err(|e| (-32603, format!("查询工具定义失败: {e}")))?
-                {
-                    let en: i64 = r.try_get("enabled").unwrap_or(1);
-                    if en == 0 {
-                        return Err((-32602, format!("工具 `{candidate}` 已被管理员停用")));
-                    }
-                    let bid: String = r.try_get("backend_id").map_err(|e| (-32603, e.to_string()))?;
-                    let orig: String = r.try_get("original_name").unwrap_or_else(|_| legacy_suffix.to_string());
-                    matched = Some((bid, orig));
-                }
-            }
-        }
-
-        match matched {
-            Some(pair) => pair,
-            None => {
-                if split_gateway_tool_name(gateway_tool_name).is_none() {
-                    return Err((
-                        -32602,
-                        format!(
-                            "无效的工具名 `{gateway_tool_name}`：缺少命名空间前缀（格式应为 `{{backend_id}}_{{tool_name}}`）"
-                        ),
-                    ));
-                }
-                return Err((
-                    -32602,
-                    format!("工具 `{gateway_tool_name}` 不存在或对应后端未注册/未同步（请先刷新后端工具清单）"),
-                ));
-            }
-        }
+        return Err((
+            -32602,
+            format!(
+                "工具 `{gateway_tool_name}` 不存在或对应后端未注册/未同步（请先同步后端工具清单）"
+            ),
+        ));
     };
+
+    let enabled: i64 = row.try_get("enabled").unwrap_or(1);
+    if enabled == 0 {
+        return Err((-32602, format!("工具 `{gateway_tool_name}` 已被管理员停用")));
+    }
+    let resolved_backend_id: String = row
+        .try_get("backend_id")
+        .map_err(|e| (-32603, e.to_string()))?;
+    let original_tool_name: String = row
+        .try_get("original_name")
+        .map_err(|e| (-32603, e.to_string()))?;
 
     let cfg = load_backend_conn_config(state, &resolved_backend_id)
         .await
@@ -1430,7 +1887,7 @@ pub async fn route_and_call_tool(
             state,
             request_id,
             client_name,
-            protocol_version,
+            client_protocol_version,
             gateway_tool_name,
             &resolved_backend_id,
             &original_tool_name,
@@ -1442,20 +1899,41 @@ pub async fn route_and_call_tool(
         .await;
         return Err((
             -32002,
-            format!("后端 `{resolved_backend_id}` 并发已达上限 ({})", cfg.concurrency_limit),
+            format!(
+                "后端 `{resolved_backend_id}` 并发已达上限 ({})",
+                cfg.concurrency_limit
+            ),
         ));
     };
 
-    let call_res = invoke_downstream_tool(state, &cfg, &original_tool_name, arguments).await;
+    let mut last_err = None;
+    let total_attempts = cfg.max_retries + 1;
+    let mut final_val = None;
+
+    for attempt in 0..total_attempts {
+        match invoke_downstream_tool_once(state, &cfg, &original_tool_name, arguments).await {
+            Ok(val) => {
+                final_val = Some(val);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < total_attempts {
+                    state.invalidate_downstream_session(&resolved_backend_id);
+                }
+            }
+        }
+    }
+
     let latency = started.elapsed().as_millis() as i64;
 
-    match call_res {
-        Ok(result_val) => {
+    match final_val {
+        Some(result_val) => {
             record_tool_call_log(
                 state,
                 request_id,
                 client_name,
-                protocol_version,
+                client_protocol_version,
                 gateway_tool_name,
                 &resolved_backend_id,
                 &original_tool_name,
@@ -1467,14 +1945,16 @@ pub async fn route_and_call_tool(
             .await;
             Ok(result_val)
         }
-        Err(e) => {
-            let err_str = e.to_string();
+        None => {
+            let err_str = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "未知下游调用错误".to_string());
             let _ = mark_backend_health(state, &resolved_backend_id, "degraded", &err_str).await;
             record_tool_call_log(
                 state,
                 request_id,
                 client_name,
-                protocol_version,
+                client_protocol_version,
                 gateway_tool_name,
                 &resolved_backend_id,
                 &original_tool_name,
@@ -1494,13 +1974,14 @@ pub async fn route_and_call_tool(
     }
 }
 
-async fn invoke_downstream_tool(
+async fn invoke_downstream_tool_once(
     state: &AppState,
     cfg: &BackendConnConfig,
     original_tool_name: &str,
     arguments: &Value,
 ) -> Result<Value> {
     if cfg.transport_type == "stdio" {
+        let proposed = cfg.proposed_init_protocol();
         let responses = run_stdio_exchange(
             cfg,
             &[
@@ -1509,9 +1990,12 @@ async fn invoke_downstream_tool(
                     "id": 1,
                     "method": "initialize",
                     "params": {
-                        "protocolVersion": cfg.protocol_version,
+                        "protocolVersion": proposed.as_str(),
                         "capabilities": {},
-                        "clientInfo": { "name": "mcp-gateway", "version": "0.1.0" }
+                        "clientInfo": {
+                            "name": "mcp-gateway",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
                     }
                 }),
                 json!({
@@ -1534,46 +2018,110 @@ async fn invoke_downstream_tool(
 
         let resp = responses
             .get(&2)
-            .ok_or_else(|| anyhow!("stdio 后端未返回 tools/call 响应"))?;
+            .ok_or_else(|| anyhow!("stdio 后端未返回 `tools/call` 响应"))?;
         if let Some(err) = resp.get("error") {
             return Err(anyhow!("远端工具报错: {err}"));
         }
-        Ok(resp.get("result").cloned().unwrap_or_else(|| json!({})))
-    } else {
-        // Stateless 2026-07-28 direct POST first; fallback to initialize handshake if legacy server demands session
-        let call_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": original_tool_name,
-                "arguments": arguments
-            }
-        });
+        return Ok(resp.get("result").cloned().unwrap_or_else(|| json!({})));
+    }
 
-        match send_http_jsonrpc(state, cfg, &call_req, None).await {
-            Ok((val, _)) if val.get("error").is_none() => {
-                Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
-            }
-            _ => {
-                let init_req = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": cfg.protocol_version,
-                        "capabilities": {},
-                        "clientInfo": { "name": "mcp-gateway", "version": "0.1.0" }
-                    }
-                });
-                let (_, sid) = send_http_jsonrpc(state, cfg, &init_req, None).await?;
-                let (val, _) =
-                    send_http_jsonrpc(state, cfg, &call_req, sid.as_deref()).await?;
-                if let Some(err) = val.get("error") {
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": original_tool_name,
+            "arguments": arguments
+        }
+    });
+
+    if cfg.transport_type == "sse" {
+        let (_, _, resp_opt) =
+            run_classic_sse_exchange(state, cfg, Some((&call_req, 2))).await?;
+        let val = resp_opt.ok_or_else(|| anyhow!("SSE 下游未返回 `tools/call` 响应"))?;
+        if let Some(err) = val.get("error") {
+            return Err(anyhow!("远端工具报错: {err}"));
+        }
+        return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
+    }
+
+    // Streamable HTTP (or auto-negotiated HTTP+SSE) using cached downstream session
+    let cached = match state.downstream_sessions.get(&cfg.backend_id) {
+        Some(entry) => entry.value().clone(),
+        None => establish_http_downstream_session(state, cfg, true).await?,
+    };
+
+    if cached.transport_mode == DownstreamTransportMode::ClassicHttpSse {
+        let (_, _, resp_opt) =
+            run_classic_sse_exchange(state, cfg, Some((&call_req, 2))).await?;
+        let val = resp_opt.ok_or_else(|| anyhow!("SSE 下游未返回 `tools/call` 响应"))?;
+        if let Some(err) = val.get("error") {
+            return Err(anyhow!("远端工具报错: {err}"));
+        }
+        return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
+    }
+
+    match send_http_jsonrpc(
+        state,
+        cfg,
+        &call_req,
+        cached.session_id.as_deref(),
+        Some(cached.negotiated_protocol),
+    )
+    .await
+    {
+        Ok((val, _, _)) if val.get("error").is_none() => {
+            Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
+        }
+        Ok((val, _, _)) => {
+            // Check if error is session expiration (-32001 / -32002) -> re-handshake once cleanly
+            let err_code = val
+                .pointer("/error/code")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if matches!(err_code, -32001 | -32002) {
+                state.invalidate_downstream_session(&cfg.backend_id);
+                let fresh = establish_http_downstream_session(state, cfg, true).await?;
+                let (retry_val, _, _) = send_http_jsonrpc(
+                    state,
+                    cfg,
+                    &call_req,
+                    fresh.session_id.as_deref(),
+                    Some(fresh.negotiated_protocol),
+                )
+                .await?;
+                if let Some(err) = retry_val.get("error") {
                     return Err(anyhow!("远端工具返回错误: {err}"));
                 }
-                Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
+                return Ok(retry_val
+                    .get("result")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})));
             }
+            Err(anyhow!(
+                "远端工具返回错误: {}",
+                val.get("error").unwrap_or(&Value::Null)
+            ))
+        }
+        Err(_) => {
+            // Network / HTTP 404 expired session -> re-handshake once and retry
+            state.invalidate_downstream_session(&cfg.backend_id);
+            let fresh = establish_http_downstream_session(state, cfg, true).await?;
+            let (retry_val, _, _) = send_http_jsonrpc(
+                state,
+                cfg,
+                &call_req,
+                fresh.session_id.as_deref(),
+                Some(fresh.negotiated_protocol),
+            )
+            .await?;
+            if let Some(err) = retry_val.get("error") {
+                return Err(anyhow!("远端工具返回错误: {err}"));
+            }
+            Ok(retry_val
+                .get("result")
+                .cloned()
+                .unwrap_or_else(|| json!({})))
         }
     }
 }
@@ -1618,12 +2166,10 @@ async fn record_tool_call_log(
 }
 
 pub async fn list_recent_tool_calls(state: &AppState, limit: i64) -> Result<Vec<ToolCallLog>> {
-    let rows = sqlx::query(
-        "SELECT * FROM tool_call_logs ORDER BY created_at DESC LIMIT ?",
-    )
-    .bind(limit.clamp(1, 500))
-    .fetch_all(&state.storage.pool)
-    .await?;
+    let rows = sqlx::query("SELECT * FROM tool_call_logs ORDER BY created_at DESC LIMIT ?")
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&state.storage.pool)
+        .await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {

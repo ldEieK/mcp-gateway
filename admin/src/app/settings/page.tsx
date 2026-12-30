@@ -49,12 +49,40 @@ import {
   Power,
 } from "lucide-react"
 
+const ALL_MCP_PROTOCOLS = [
+  {
+    version: "2026-07-28",
+    title: "MCP 2026-07-28",
+    desc: "Streamable HTTP 无状态发现 (server/discover) + 会话握手 + Skills 扩展",
+  },
+  {
+    version: "2025-11-25",
+    title: "MCP 2025-11-25",
+    desc: "标准 initialize 会话握手 + MCP-Protocol-Version 头 + Extensions 扩展能力",
+  },
+  {
+    version: "2025-06-18",
+    title: "MCP 2025-06-18",
+    desc: "标准 initialize 会话握手 + 结构化 title/_meta 元数据（无 JSON-RPC 批处理）",
+  },
+  {
+    version: "2025-03-26",
+    title: "MCP 2025-03-26",
+    desc: "首版 Streamable HTTP Mcp-Session-Id 会话协议（支持 JSON-RPC 批处理数组）",
+  },
+  {
+    version: "2024-11-05",
+    title: "MCP 2024-11-05",
+    desc: "早期主流标准：同时支持 Classic HTTP+SSE (/sse + /mcp/messages) 与 Streamable HTTP 握手",
+  },
+] as const
+
 const DEFAULT_GW: GatewaySettings = {
   require_mcp_token: false,
   allow_http: true,
   allowed_origins: [],
-  default_protocol_version: "2026-07-28",
-  enable_legacy_mcp_compat: true,
+  enabled_protocols: ALL_MCP_PROTOCOLS.map((p) => p.version),
+  session_ttl_secs: 3600,
   default_backend_timeout_ms: 30000,
   global_rate_limit_rpm: 600,
   public_base_url: "http://127.0.0.1:8080",
@@ -417,14 +445,15 @@ export default function SettingsPage() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-theme mb-1.5">首选对外 MCP 协议版本</label>
-                    <GlassSelect
-                      value={gw.default_protocol_version}
-                      onValueChange={(v) => setGw({ ...gw, default_protocol_version: v })}
-                      options={[
-                        { value: "2026-07-28", label: "2026-07-28 (官方最新无状态 Streamable HTTP)" },
-                        { value: "2025-06-18", label: "2025-06-18" },
-                      ]}
+                    <label className="block text-xs text-theme mb-1.5">
+                      MCP 握手会话空闲超时 (秒)
+                    </label>
+                    <GlassInput
+                      type="number"
+                      value={gw.session_ttl_secs}
+                      onChange={(e) =>
+                        setGw({ ...gw, session_ttl_secs: Number(e.target.value) || 3600 })
+                      }
                     />
                   </div>
                   <div>
@@ -452,17 +481,43 @@ export default function SettingsPage() {
                 </div>
 
                 <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-medium text-theme">
+                      允许客户端握手协商的 MCP 协议集（网关按每个客户端 initialize 请求版本一对一独立协商并锁定返回格式）
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {ALL_MCP_PROTOCOLS.map((proto) => {
+                      const enabledList = gw.enabled_protocols || []
+                      const isChecked = enabledList.includes(proto.version)
+                      return (
+                        <GlassSwitch
+                          key={proto.version}
+                          checked={isChecked}
+                          onCheckedChange={(checked) => {
+                            const next = checked
+                              ? Array.from(new Set([...enabledList, proto.version]))
+                              : enabledList.filter((v) => v !== proto.version)
+                            if (next.length === 0) {
+                              setNotice("请至少保留启用一套 MCP 协议版本")
+                              return
+                            }
+                            setGw({ ...gw, enabled_protocols: next })
+                          }}
+                          label={proto.title}
+                          description={proto.desc}
+                        />
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
                   <GlassSwitch
                     checked={gw.require_mcp_token}
                     onCheckedChange={(v) => setGw({ ...gw, require_mcp_token: v })}
-                    label="强制 `/mcp` 客户端提供 Bearer API Token 认证"
+                    label="强制 `/mcp` 与 `/sse` 客户端提供 Bearer API Token 认证"
                     description="认证与传输加密独立配置：即使在内网纯 HTTP 部署下也可开启认证"
-                  />
-                  <GlassSwitch
-                    checked={gw.enable_legacy_mcp_compat}
-                    onCheckedChange={(v) => setGw({ ...gw, enable_legacy_mcp_compat: v })}
-                    label="启用旧版 MCP 客户端兼容层 (2025-03-26 / 2024-11-05)"
-                    description="开启后自动协商旧版 Session Header；不支持的未知版本仍返回可诊断标准错误"
                   />
                 </div>
 
@@ -473,7 +528,7 @@ export default function SettingsPage() {
                     filename="nginx-mcp-gateway.conf"
                     maxHeight="280px"
                     defaultWrap={false}
-                    code={`location /mcp {\n    proxy_pass http://127.0.0.1:8080/mcp;\n    proxy_http_version 1.1;\n    proxy_buffering off;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n}`}
+                    code={`location ^~ /mcp {\n    proxy_pass http://127.0.0.1:8080;\n    proxy_http_version 1.1;\n    proxy_buffering off;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n}\nlocation = /sse {\n    proxy_pass http://127.0.0.1:8080/sse;\n    proxy_http_version 1.1;\n    proxy_buffering off;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n}`}
                   />
                 </div>
 

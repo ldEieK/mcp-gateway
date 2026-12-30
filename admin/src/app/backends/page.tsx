@@ -98,7 +98,7 @@ const EMPTY_FORM: UpsertBackendInput = {
   clear_custom_headers: false,
   env_vars: {},
   clear_env: false,
-  protocol_version: "2026-07-28",
+  protocol_version: "auto",
   timeout_ms: 30000,
   max_retries: 1,
   concurrency_limit: 16,
@@ -130,7 +130,6 @@ export default function BackendsPage() {
   const [impactPreview, setImpactPreview] = useState<BackendImpactPreview | null>(null)
   const [migrateTarget, setMigrateTarget] = useState<McpBackend | null>(null)
   const [newBackendId, setNewBackendId] = useState("")
-  const [keepAlias, setKeepAlias] = useState(true)
 
   const load = async () => {
     setLoading(true)
@@ -165,7 +164,7 @@ export default function BackendsPage() {
       display_name: b.display_name,
       description: b.description,
       tags: b.tags,
-      transport_type: b.transport_type === "stdio" ? "stdio" : "http",
+      transport_type: b.transport_type === "stdio" ? "stdio" : b.transport_type === "sse" ? "sse" : "http",
       endpoint_url: b.endpoint_url,
       command: b.command,
       args: b.args,
@@ -240,7 +239,7 @@ export default function BackendsPage() {
 
     const customHeaders: Record<string, string> = {}
     let authHeaderValue = ""
-    if (form.transport_type === "http" && !form.clear_custom_headers) {
+    if ((form.transport_type === "http" || form.transport_type === "sse") && !form.clear_custom_headers) {
       for (const row of headerRows) {
         const k = row.key.trim()
         if (!k || isEmptyPresetValue(row.value)) continue
@@ -279,6 +278,7 @@ export default function BackendsPage() {
         ok: false,
         latency_ms: 0,
         protocol_version: form.protocol_version,
+        negotiated_protocol: "",
         server_info: "",
         tool_count: 0,
         sample_tools: [],
@@ -355,7 +355,6 @@ export default function BackendsPage() {
   const openMigratePreview = async (b: McpBackend) => {
     setMigrateTarget(b)
     setNewBackendId(`${b.backend_id}-v2`)
-    setKeepAlias(true)
     try {
       const p = await adminApi.previewBackendImpact(b.backend_id, `${b.backend_id}-v2`)
       setImpactPreview(p)
@@ -379,10 +378,8 @@ export default function BackendsPage() {
     if (!migrateTarget) return
     setSaving(true)
     try {
-      await adminApi.migrateBackendId(migrateTarget.backend_id, newBackendId.trim(), keepAlias)
-      setNotice(
-        `后端 ID 已迁移为 \`${newBackendId.trim()}\`${keepAlias ? "（已保留旧前缀兼容路由别名）" : ""}`
-      )
+      await adminApi.migrateBackendId(migrateTarget.backend_id, newBackendId.trim())
+      setNotice(`后端 ID 已更新为 \`${newBackendId.trim()}\`，工具前缀已同步刷新`)
       setMigrateTarget(null)
       load()
     } catch (e) {
@@ -408,7 +405,7 @@ export default function BackendsPage() {
 
   // Build live masked header preview for the right-hand JSON panel
   const previewHeaders: Record<string, string> = {}
-  if (form.transport_type === "http") {
+  if (form.transport_type === "http" || form.transport_type === "sse") {
     for (const row of headerRows) {
       const k = row.key.trim()
       if (!k) continue
@@ -508,7 +505,7 @@ export default function BackendsPage() {
                         : b.endpoint_url}
                     </p>
                     <p className="text-[11px] text-[var(--text-muted)]">
-                      MCP {b.protocol_version} · 超时 {b.timeout_ms}ms · 并发上限 {b.concurrency_limit}
+                      MCP {b.protocol_version === "auto" ? (b.negotiated_protocol ? `自动 (${b.negotiated_protocol})` : "自动协商") : b.protocol_version} · 超时 {b.timeout_ms}ms · 并发上限 {b.concurrency_limit}
                       {b.custom_header_keys && b.custom_header_keys.length > 0
                         ? ` · ${b.custom_header_keys.length} 个鉴权头`
                         : b.has_auth_header
@@ -607,7 +604,7 @@ export default function BackendsPage() {
                       <button
                         type="button"
                         onClick={() => openMigratePreview(b)}
-                        title="变更 backend_id 与兼容别名迁移"
+                        title="变更 backend_id 工具命名空间前缀"
                         className="p-1.5 rounded-lg hover:bg-amber-500/20 text-amber-300 active:scale-90 transition-all duration-150 cursor-pointer"
                       >
                         <ArrowRightLeft className="w-4 h-4" />
@@ -698,38 +695,49 @@ export default function BackendsPage() {
                 <GlassSelect
                   value={form.transport_type}
                   onValueChange={(v) =>
-                    setForm({ ...form, transport_type: v as "http" | "stdio" })
+                    setForm({ ...form, transport_type: v as "http" | "sse" | "stdio" })
                   }
                   options={[
                     {
                       value: "http",
                       label: "远程 Streamable HTTP MCP",
-                      description: "通过 HTTP POST JSON-RPC / SSE 连接下游服务",
+                      description: "支持 2025-03-26 ~ 2026-07-28（自动模式下可自适应探测 HTTP+SSE）",
+                    },
+                    {
+                      value: "sse",
+                      label: "远程 Classic HTTP+SSE MCP",
+                      description: "经典 2024-11-05 GET /sse + POST endpoint 双通道传输",
                     },
                     {
                       value: "stdio",
                       label: "本地进程 stdio MCP",
-                      description: "受控启动本地命令行子进程并通过 stdin/stdout 通信",
+                      description: "受控启动本地命令行子进程并通过 stdin/stdout 握手通信",
                     },
                   ]}
                 />
               </div>
               <div>
-                <label className="block text-xs text-theme mb-1.5">协议版本基线</label>
+                <label className="block text-xs text-theme mb-1.5">协议握手协商策略</label>
                 <GlassSelect
                   value={form.protocol_version}
                   onValueChange={(v) => setForm({ ...form, protocol_version: v })}
                   options={[
-                    { value: "2026-07-28", label: "2026-07-28 (最新无状态 Streamable HTTP)" },
-                    { value: "2025-06-18", label: "2025-06-18 (兼容模式)" },
-                    { value: "2025-03-26", label: "2025-03-26 (旧版 Session 兼容)" },
-                    { value: "2024-11-05", label: "2024-11-05 (早期兼容)" },
+                    {
+                      value: "auto",
+                      label: "自动握手协商 (推荐 · 自适应下游版本)",
+                      description: "按服务端 initialize / discover 响应自动采纳匹配的协议版本与会话",
+                    },
+                    { value: "2026-07-28", label: "固定 2026-07-28 (Streamable HTTP)" },
+                    { value: "2025-11-25", label: "固定 2025-11-25 (含 Extensions 能力)" },
+                    { value: "2025-06-18", label: "固定 2025-06-18 (含结构化 _meta)" },
+                    { value: "2025-03-26", label: "固定 2025-03-26 (Streamable HTTP 会话)" },
+                    { value: "2024-11-05", label: "固定 2024-11-05 (HTTP+SSE / 早期标准)" },
                   ]}
                 />
               </div>
             </div>
 
-            {form.transport_type === "http" ? (
+            {form.transport_type === "http" || form.transport_type === "sse" ? (
               <div className="space-y-3.5">
                 <div>
                   <label className="block text-xs text-theme mb-1.5">HTTP MCP Endpoint URL</label>
@@ -982,7 +990,7 @@ export default function BackendsPage() {
                   <div className="space-y-1.5 text-xs text-emerald-100/85">
                     {testResult.server_info && (
                       <p className="text-[11px] text-emerald-200/80">
-                        服务端信息：{testResult.server_info}（协议 {testResult.protocol_version}）
+                        服务端信息：{testResult.server_info}（协商协议 {testResult.negotiated_protocol || testResult.protocol_version}）
                       </p>
                     )}
                     {testResult.sample_tools.length > 0 && (
@@ -1023,11 +1031,12 @@ export default function BackendsPage() {
                 {
                   backend_id: form.backend_id || "example",
                   transport: form.transport_type,
+                  protocol_negotiation: form.protocol_version,
                   endpoint:
-                    form.transport_type === "http"
+                    form.transport_type === "http" || form.transport_type === "sse"
                       ? form.endpoint_url || "http://127.0.0.1:3001/mcp"
                       : `${form.command || "npx"} ${argsText}`.trim(),
-                  ...(form.transport_type === "http"
+                  ...(form.transport_type === "http" || form.transport_type === "sse"
                     ? { request_headers: previewHeaders }
                     : {}),
                   namespace_rule: `${form.backend_id || "example"}_{original_tool_name}`,
@@ -1082,12 +1091,12 @@ export default function BackendsPage() {
         </div>
       </GlassModal>
 
-      {/* backend_id 变更迁移与兼容别名窗口弹窗 */}
+      {/* backend_id 命名空间重命名弹窗 */}
       <GlassModal
         isOpen={Boolean(migrateTarget)}
         onClose={() => setMigrateTarget(null)}
-        title={`迁移后端 ID · ${migrateTarget?.backend_id || ""}`}
-        subtitle="支持生成新工具前缀的同时保留旧 ID 兼容路由别名，避免现有 MCP 客户端突然失效"
+        title={`变更后端 ID · ${migrateTarget?.backend_id || ""}`}
+        subtitle="直接重命名工具命名空间前缀并向所有在线 MCP 会话广播 tools/list_changed"
         size="xl"
         footer={
           <div className="flex justify-end gap-2.5">
@@ -1095,7 +1104,7 @@ export default function BackendsPage() {
               取消
             </GlassButton>
             <GlassButton variant="primary" onClick={confirmMigrateId} disabled={saving}>
-              {saving ? "迁移中..." : "执行 ID 迁移"}
+              {saving ? "更新中..." : "确认变更 ID"}
             </GlassButton>
           </div>
         }
@@ -1108,12 +1117,6 @@ export default function BackendsPage() {
               onChange={(e) => refreshMigratePreview(e.target.value.toLowerCase())}
             />
           </div>
-          <GlassSwitch
-            checked={keepAlias}
-            onCheckedChange={setKeepAlias}
-            label="保留旧前缀兼容路由别名（推荐）"
-            description="开启后客户端继续调用旧前缀工具名时仍可平滑路由至新后端 ID"
-          />
           {impactPreview && (
             <CodeViewer
               language="json"

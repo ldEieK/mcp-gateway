@@ -30,6 +30,22 @@ const nextConfig: NextConfig = {
         destination: `${BACKEND_URL}/mcp`,
       },
       {
+        source: "/mcp/:path*",
+        destination: `${BACKEND_URL}/mcp/:path*`,
+      },
+      {
+        source: "/sse",
+        destination: `${BACKEND_URL}/sse`,
+      },
+      {
+        source: "/messages",
+        destination: `${BACKEND_URL}/messages`,
+      },
+      {
+        source: "/healthz",
+        destination: `${BACKEND_URL}/healthz`,
+      },
+      {
         source: "/.well-known/:path*",
         destination: `${BACKEND_URL}/.well-known/:path*`,
       },

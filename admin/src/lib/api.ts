@@ -9,7 +9,7 @@ export interface McpBackend {
   display_name: string
   description: string
   tags: string[]
-  transport_type: "http" | "stdio" | string
+  transport_type: "http" | "sse" | "stdio" | string
   endpoint_url: string
   command: string
   args: string[]
@@ -17,6 +17,7 @@ export interface McpBackend {
   has_env_secrets: boolean
   custom_header_keys?: string[]
   protocol_version: string
+  negotiated_protocol?: string
   timeout_ms: number
   max_retries: number
   concurrency_limit: number
@@ -26,7 +27,6 @@ export interface McpBackend {
   last_synced_at?: string | null
   last_error: string
   tool_count: number
-  alias_from: string[]
   created_at: string
   updated_at: string
 }
@@ -36,7 +36,7 @@ export interface UpsertBackendInput {
   display_name: string
   description: string
   tags: string[]
-  transport_type: "http" | "stdio"
+  transport_type: "http" | "sse" | "stdio"
   endpoint_url: string
   command: string
   args: string[]
@@ -57,6 +57,7 @@ export interface TestBackendResult {
   ok: boolean
   latency_ms: number
   protocol_version: string
+  negotiated_protocol: string
   server_info: string
   tool_count: number
   sample_tools: string[]
@@ -68,7 +69,6 @@ export interface BackendImpactPreview {
   display_name: string
   affected_tool_count: number
   affected_gateway_tools: string[]
-  active_aliases: string[]
   renamed_preview: { old_gateway_name: string; new_gateway_name: string }[]
   warning: string
 }
@@ -289,8 +289,8 @@ export interface GatewaySettings {
   require_mcp_token: boolean
   allow_http: boolean
   allowed_origins: string[]
-  default_protocol_version: string
-  enable_legacy_mcp_compat: boolean
+  enabled_protocols: string[]
+  session_ttl_secs: number
   default_backend_timeout_ms: number
   global_rate_limit_rpm: number
   public_base_url: string
@@ -309,10 +309,11 @@ export interface PythonRuntimeSettings {
 export interface DashboardData {
   gateway: {
     mcp_endpoint: string
+    mcp_sse_endpoint: string
     skills_discovery_endpoint: string
     well_known_skills_endpoint: string
-    protocol_version: string
-    legacy_compat: boolean
+    enabled_protocols: string[]
+    active_mcp_sessions: number
     is_plain_http: boolean
     require_mcp_token: boolean
     admin_auth_enabled: boolean
@@ -487,12 +488,11 @@ export const adminApi = {
       `/api/admin/backends/${encodeURIComponent(backendId)}/impact${qs}`
     )
   },
-  migrateBackendId: (backendId: string, newBackendId: string, keepCompatAlias: boolean) =>
+  migrateBackendId: (backendId: string, newBackendId: string) =>
     request<McpBackend>(`/api/admin/backends/${encodeURIComponent(backendId)}/migrate-id`, {
       method: "POST",
       body: JSON.stringify({
         new_backend_id: newBackendId,
-        keep_compat_alias: keepCompatAlias,
       }),
     }),
   deleteBackend: (backendId: string) =>

@@ -45,7 +45,6 @@ struct PortableConfigBundle {
     gateway_settings: GatewaySettings,
     python_settings: PythonRuntimeSettings,
     backends: Vec<PortableBackendDef>,
-    backend_aliases: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,25 +163,10 @@ pub async fn build_backup_bundle(
             });
         }
 
-        let alias_rows =
-            sqlx::query("SELECT old_backend_id, target_backend_id FROM backend_aliases")
-                .fetch_all(&state.storage.pool)
-                .await?;
-        let aliases: Vec<(String, String)> = alias_rows
-            .into_iter()
-            .filter_map(|r| {
-                Some((
-                    r.try_get("old_backend_id").ok()?,
-                    r.try_get("target_backend_id").ok()?,
-                ))
-            })
-            .collect();
-
         let cfg_bundle = PortableConfigBundle {
             gateway_settings: gw,
             python_settings: py,
             backends: portable_backends,
-            backend_aliases: aliases,
         };
         staged_files.push((
             "config/gateway_config.json".to_string(),

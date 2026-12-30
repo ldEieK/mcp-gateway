@@ -25,6 +25,7 @@ use crate::{
         CryptoService,
     },
     domain::{GatewaySettings, PythonRuntimeSettings},
+    protocol::McpProtocol,
     service::{
         audit::{list_api_tokens, list_audit_logs, record_audit},
         backup::{
@@ -213,10 +214,17 @@ async fn get_dashboard(State(state): State<AppState>) -> AppResult<Json<ApiRespo
     Ok(ApiResponse::ok(json!({
         "gateway": {
             "mcp_endpoint": format!("{}/mcp", gw.public_base_url),
+            "mcp_sse_endpoint": format!("{}/sse", gw.public_base_url),
             "skills_discovery_endpoint": format!("{}/api/public/skills", gw.public_base_url),
             "well_known_skills_endpoint": format!("{}/.well-known/agent-skills/index.json", gw.public_base_url),
-            "protocol_version": gw.default_protocol_version,
-            "legacy_compat": gw.enable_legacy_mcp_compat,
+            "enabled_protocols": McpProtocol::parse_enabled_list(&gw.enabled_protocols)
+                .into_iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>(),
+            "active_mcp_sessions": {
+                state.evict_expired_mcp_sessions(gw.session_ttl_secs);
+                state.mcp_sessions.len()
+            },
             "is_plain_http": gw.public_base_url.starts_with("http://"),
             "require_mcp_token": gw.require_mcp_token,
             "admin_auth_enabled": true,
@@ -271,7 +279,7 @@ async fn api_update_backend(
     let requested_id = input.backend_id.trim().to_string();
     let mut renamed_from: Option<String> = None;
     if !requested_id.is_empty() && requested_id != backend_id {
-        let migrated = migrate_backend_id(&state, &backend_id, &requested_id, false).await?;
+        let migrated = migrate_backend_id(&state, &backend_id, &requested_id).await?;
         renamed_from = Some(backend_id);
         input.backend_id = migrated.backend_id;
     } else {
@@ -335,11 +343,6 @@ async fn api_preview_backend_impact(
 #[derive(Deserialize)]
 struct MigrateIdBody {
     new_backend_id: String,
-    #[serde(default = "default_keep_alias")]
-    keep_compat_alias: bool,
-}
-fn default_keep_alias() -> bool {
-    true
 }
 
 async fn api_migrate_backend_id(
@@ -347,16 +350,14 @@ async fn api_migrate_backend_id(
     Path(backend_id): Path<String>,
     Json(body): Json<MigrateIdBody>,
 ) -> AppResult<Json<ApiResponse<Value>>> {
-    let updated =
-        migrate_backend_id(&state, &backend_id, &body.new_backend_id, body.keep_compat_alias)
-            .await?;
+    let updated = migrate_backend_id(&state, &backend_id, &body.new_backend_id).await?;
     record_audit(
         &state.storage,
         "admin",
         "backend.migrate_id",
         "mcp_backend",
         &updated.backend_id,
-        &json!({ "from": backend_id, "to": updated.backend_id, "keep_alias": body.keep_compat_alias }),
+        &json!({ "from": backend_id, "to": updated.backend_id }),
     )
     .await;
     Ok(ApiResponse::ok(json!(updated)))
@@ -1217,11 +1218,23 @@ async fn api_save_gateway_settings(
     State(state): State<AppState>,
     Json(mut settings): Json<GatewaySettings>,
 ) -> AppResult<Json<ApiResponse<Value>>> {
+    let valid_protos: Vec<String> = McpProtocol::ALL
+        .iter()
+        .filter(|p| settings.enabled_protocols.iter().any(|s| s.trim() == p.as_str()))
+        .map(|p| p.as_str().to_string())
+        .collect();
+    if valid_protos.is_empty() {
+        return Err(AppError::BadRequest(
+            "请至少启用一个对外支持的 MCP 协议版本".to_string(),
+        ));
+    }
+    settings.enabled_protocols = valid_protos;
+    settings.session_ttl_secs = settings.session_ttl_secs.clamp(60, 86_400 * 7);
     settings.public_base_url = settings.public_base_url.trim_end_matches('/').to_string();
     save_json_config(
         &state.storage,
         KEY_GATEWAY_SETTINGS,
-        "MCP 网关协议与安全配置",
+        "MCP 网关多协议与安全配置",
         &settings,
     )
     .await

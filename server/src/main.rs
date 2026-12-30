@@ -1,6 +1,7 @@
 mod api;
 mod common;
 mod domain;
+mod protocol;
 mod service;
 mod state;
 mod storage;
@@ -34,7 +35,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
 
     tracing::info!(
-        "MCP Gateway & Agent Skills Center 启动于 http://{listen_addr} | MCP 入口: /mcp | 技能索引: /api/public/skills | 数据目录: {:?}",
+        "MCP Gateway & Agent Skills Center 启动于 http://{listen_addr} | Streamable HTTP: /mcp | HTTP+SSE: /sse | 技能索引: /api/public/skills | 数据目录: {:?}",
         cfg.data_dir
     );
     if cfg.is_plain_http_public() {
