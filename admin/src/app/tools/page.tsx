@@ -8,10 +8,11 @@ import {
   GlassButton,
   GlassDrawer,
   GlassSwitch,
+  GlassTextarea,
   GlassToast,
 } from "@/components/glass"
 import { adminApi, AggregatedTool } from "@/lib/api"
-import { Wrench, Play, Server, CheckCircle2, Copy, Check, RefreshCw } from "lucide-react"
+import { Wrench, Play, Server, CheckCircle2, Copy, Check, RefreshCw, Save, RotateCcw } from "lucide-react"
 
 export default function ToolsPage() {
   const [tools, setTools] = useState<AggregatedTool[]>([])
@@ -23,6 +24,8 @@ export default function ToolsPage() {
 
   // Detail & live invocation drawer
   const [selectedTool, setSelectedTool] = useState<AggregatedTool | null>(null)
+  const [customDescDraft, setCustomDescDraft] = useState("")
+  const [savingDesc, setSavingDesc] = useState(false)
   const [argsJson, setArgsJson] = useState("{}")
   const [calling, setCalling] = useState(false)
   const [callOutput, setCallOutput] = useState<string | null>(null)
@@ -51,13 +54,15 @@ export default function ToolsPage() {
       !q ||
       t.gateway_name.toLowerCase().includes(q) ||
       t.original_name.toLowerCase().includes(q) ||
-      t.description.toLowerCase().includes(q)
+      t.description.toLowerCase().includes(q) ||
+      (t.custom_description || "").toLowerCase().includes(q)
     const matchB = backendFilter === "全部后端" || t.backend_id === backendFilter
     return matchQ && matchB
   })
 
   const openDebugger = (tool: AggregatedTool) => {
     setSelectedTool(tool)
+    setCustomDescDraft(tool.custom_description || "")
     const props = (tool.input_schema?.properties || {}) as Record<string, unknown>
     const sample: Record<string, unknown> = {}
     Object.keys(props).forEach((k) => {
@@ -65,6 +70,32 @@ export default function ToolsPage() {
     })
     setArgsJson(JSON.stringify(sample, null, 2))
     setCallOutput(null)
+  }
+
+  const handleSaveToolDesc = async (nextDesc: string) => {
+    if (!selectedTool) return
+    setSavingDesc(true)
+    try {
+      const res = await adminApi.updateToolDescription(selectedTool.id, nextDesc)
+      setCustomDescDraft(res.custom_description)
+      setSelectedTool({ ...selectedTool, custom_description: res.custom_description })
+      setTools((prev) =>
+        prev.map((item) =>
+          item.id === selectedTool.id
+            ? { ...item, custom_description: res.custom_description }
+            : item
+        )
+      )
+      setNotice(
+        res.custom_description
+          ? `已保存工具 ${selectedTool.gateway_name} 的自定义提示词`
+          : `已恢复工具 ${selectedTool.gateway_name} 的原始描述`
+      )
+    } catch (e) {
+      setNotice(`保存工具提示失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSavingDesc(false)
+    }
   }
 
   const handleInvoke = async () => {
@@ -171,20 +202,33 @@ export default function ToolsPage() {
                         {t.backend_display_name}
                       </span>
                     </div>
-                    <p className="text-[11px] font-mono text-[var(--text-tertiary)] truncate">
-                      原名: {t.original_name}
+                    <p className="text-[11px] text-[var(--text-tertiary)] truncate">
+                      原名: <span className="font-mono">{t.original_name}</span>
                     </p>
                   </div>
                 ),
               },
               {
                 key: "description",
-                header: "功能描述",
+                header: "功能描述 / 提示词",
                 className: "w-[28%]",
                 render: (t) => (
-                  <span className="text-xs text-[var(--text-secondary)] truncate block">
-                    {t.description || "—"}
-                  </span>
+                  <div className="space-y-0.5 min-w-0">
+                    {t.custom_description ? (
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                          定制提示
+                        </span>
+                        <span className="text-xs text-white/90 truncate">
+                          {t.custom_description}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-[var(--text-secondary)] truncate block">
+                        {t.description || "—"}
+                      </span>
+                    )}
+                  </div>
                 ),
               },
               {
@@ -245,9 +289,48 @@ export default function ToolsPage() {
       >
         {selectedTool && (
           <div className="space-y-5">
-            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              {selectedTool.description || "该工具未提供文本说明"}
-            </p>
+            <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-medium text-white">
+                    对外工具提示词覆盖（<span className="font-mono">tools/list description</span>）
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                    填写后将替代原始工具描述下发给 AI 客户端，且重新同步后端工具时自动保留
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {selectedTool.custom_description && (
+                    <GlassButton
+                      size="sm"
+                      variant="ghost"
+                      disabled={savingDesc}
+                      onClick={() => handleSaveToolDesc("")}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> 恢复原描述
+                    </GlassButton>
+                  )}
+                  <GlassButton
+                    size="sm"
+                    variant="primary"
+                    disabled={savingDesc}
+                    onClick={() => handleSaveToolDesc(customDescDraft)}
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {savingDesc ? "保存中..." : "保存工具提示"}
+                  </GlassButton>
+                </div>
+              </div>
+              <GlassTextarea
+                rows={3}
+                value={customDescDraft}
+                onChange={(e) => setCustomDescDraft(e.target.value)}
+                placeholder={selectedTool.description || "输入给 AI 的工具用途说明与调用约束提示..."}
+              />
+              <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                下游原始描述：{selectedTool.description || "该工具未提供原始文本说明"}
+              </p>
+            </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div className="space-y-2">

@@ -8,6 +8,8 @@ pub struct McpBackend {
     pub backend_id: String,
     pub display_name: String,
     pub description: String,
+    #[serde(default)]
+    pub usage_hint: String,
     pub tags: Vec<String>,
     /// "http" | "sse" | "stdio"
     pub transport_type: String,
@@ -43,9 +45,13 @@ pub struct AggregatedTool {
     pub backend_id: String,
     pub backend_display_name: String,
     pub backend_health: String,
+    #[serde(default)]
+    pub backend_usage_hint: String,
     pub original_name: String,
     pub gateway_name: String,
     pub description: String,
+    #[serde(default)]
+    pub custom_description: String,
     pub input_schema: Value,
     pub enabled: bool,
     pub synced_at: String,
@@ -219,6 +225,16 @@ pub struct AuditLogEntry {
     pub created_at: String,
 }
 
+pub const DEFAULT_GATEWAY_INSTRUCTIONS: &str = r#"多协议聚合 MCP 网关与 Agent Skills 中心（工具命名规范：`{backend_id}_{tool_name}`；网关内置技能工具：`skills_list`、`skills_read`）。
+
+### 核心工具与技能调用强制规范
+1. **HAR 抓包与接口逆向分析（必须使用 `har_*` 工具集）**：
+   - 凡涉及 `.har` 抓包文件解析、HTTP/HTTPS 流量分析、API 接口逆向、鉴权 Token/Cookie 生命周期追踪、签名/加密参数识别或请求重放导出，**必须优先调用 `har_*` 系列 MCP 工具**（先用 `har_list_sessions` 查看已加载会话，或将 `.har` 文件放至 `/opt/har-mcp/data/` 后调用 `har_load_har` 载入 SQLite 缓存，再使用 `har_analyze_api`、`har_analyze_auth`、`har_analyze_flow`、`har_analyze_cookies`、`har_detect_encryption`、`har_trace_value`、`har_query_entries`、`har_search_bodies`、`har_decode_value`、`har_export_request` 等工具），严禁将大体积 `.har` 原始 JSON 直接全量读入上下文或手写一次性解析脚本。
+2. **远程服务器 SSH 连接与持久化命名保存（必须使用后台 `ssh-skill` 技能）**：
+   - 凡涉及连接其他远程服务器、执行远程命令、SCP/SFTP 上传下载、跨服传输或端口隧道（非网关宿主机本地操作），**必须使用本网关技能库维护的 `ssh-skill`**（先调用 `skills_read` 读取 `skill_id: "ssh-skill"` 完整规范，并通过 `/opt/mcp-gateway/data/envs/shared/bin/python /opt/mcp-gateway/data/skills/ssh-skill/scripts/ssh_skill.py` 执行）。
+   - **先查后连**：连接前先运行 `config list-servers` 或 `config find <关键词>` 查询已保存的服务器别名；若已存在，直接用该别名调用（如 `exec <alias> "<cmd>"`）。
+   - **首次连接必存别名**：只要首次连接一台尚未保存的新服务器，连通验证后**必须**立即为其分配清晰易记的名称（`--alias <名称>`，如用户指定名或 `prod-web-01`、`hk-node` 等语义别名）并持久化保存服务器信息（`config create --alias <名称> --host <IP或域名> --user <用户> --port <端口> --key /root/.ssh/id_ed25519 --environment <环境> --description "<用途说明>"`；若首次使用密码登录，须先将网关本机公钥 `/root/.ssh/id_ed25519.pub` 写入目标机 `~/.ssh/authorized_keys` 完成免密绑定后再执行 `config create` 保存别名，严禁明文落盘密码），并在回复中告知已保存的服务器别名，以便后续默认按名字直接连接与调用。"#;
+
 fn default_allow_http() -> bool {
     true
 }
@@ -240,6 +256,15 @@ fn default_rate_limit_rpm() -> i64 {
 fn default_public_base_url() -> String {
     "http://127.0.0.1:8080".to_string()
 }
+fn default_gateway_instructions() -> String {
+    DEFAULT_GATEWAY_INSTRUCTIONS.to_string()
+}
+fn default_expose_skills_as_tools() -> bool {
+    true
+}
+fn default_auto_append_catalog() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewaySettings {
@@ -259,6 +284,12 @@ pub struct GatewaySettings {
     pub global_rate_limit_rpm: i64,
     #[serde(default = "default_public_base_url")]
     pub public_base_url: String,
+    #[serde(default = "default_gateway_instructions")]
+    pub gateway_instructions: String,
+    #[serde(default = "default_expose_skills_as_tools")]
+    pub expose_skills_as_tools: bool,
+    #[serde(default = "default_auto_append_catalog")]
+    pub auto_append_catalog_to_instructions: bool,
 }
 
 impl Default for GatewaySettings {
@@ -272,6 +303,9 @@ impl Default for GatewaySettings {
             default_backend_timeout_ms: default_backend_timeout_ms(),
             global_rate_limit_rpm: default_rate_limit_rpm(),
             public_base_url: default_public_base_url(),
+            gateway_instructions: default_gateway_instructions(),
+            expose_skills_as_tools: default_expose_skills_as_tools(),
+            auto_append_catalog_to_instructions: default_auto_append_catalog(),
         }
     }
 }

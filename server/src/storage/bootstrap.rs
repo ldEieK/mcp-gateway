@@ -105,6 +105,7 @@ pub async fn ensure_default_records(storage: &Storage, cfg: &AppConfig) -> Resul
             default_backend_timeout_ms: 30_000,
             global_rate_limit_rpm: 600,
             public_base_url: cfg.public_base_url.clone(),
+            ..GatewaySettings::default()
         };
         save_json_config(storage, KEY_GATEWAY_SETTINGS, "MCP 网关多协议与安全配置", &gw).await?;
     }

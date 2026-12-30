@@ -10,6 +10,7 @@ import {
   GlassModal,
   GlassSelect,
   GlassSwitch,
+  GlassTextarea,
   GlassToast,
 } from "@/components/glass"
 import {
@@ -35,6 +36,9 @@ import {
   Loader2,
   FileCode2,
   FileText,
+  Edit,
+  Save,
+  X,
 } from "lucide-react"
 
 function needsDepsInstall(s: SkillRecord): boolean {
@@ -84,6 +88,9 @@ export default function SkillsPage() {
   const [files, setFiles] = useState<SkillFileEntry[]>([])
   const [selectedFilePath, setSelectedFilePath] = useState("SKILL.md")
   const [selectedFileContent, setSelectedFileContent] = useState("")
+  const [editingFile, setEditingFile] = useState(false)
+  const [draftFileContent, setDraftFileContent] = useState("")
+  const [savingFile, setSavingFile] = useState(false)
   const [versions, setVersions] = useState<SkillVersionEntry[]>([])
 
   // GitHub Upstream Diff Modal before overwriting
@@ -114,6 +121,7 @@ export default function SkillsPage() {
     setActiveSkill(sk)
     setDrawerTab("files")
     setSelectedFilePath("SKILL.md")
+    setEditingFile(false)
     try {
       const [fList, mdRes, vList] = await Promise.all([
         adminApi.listSkillFiles(sk.skill_id),
@@ -122,6 +130,7 @@ export default function SkillsPage() {
       ])
       setFiles(fList)
       setSelectedFileContent(mdRes.content)
+      setDraftFileContent(mdRes.content)
       setVersions(vList)
     } catch (e) {
       setNotice(`读取技能详情失败：${e instanceof Error ? e.message : String(e)}`)
@@ -131,11 +140,36 @@ export default function SkillsPage() {
   const handleSelectFile = async (path: string) => {
     if (!activeSkill) return
     setSelectedFilePath(path)
+    setEditingFile(false)
     try {
       const res = await adminApi.readSkillFile(activeSkill.skill_id, path)
       setSelectedFileContent(res.content)
+      setDraftFileContent(res.content)
     } catch (e) {
       setSelectedFileContent(`读取文件失败: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const handleSaveSkillFile = async () => {
+    if (!activeSkill) return
+    setSavingFile(true)
+    try {
+      const updated = await adminApi.saveSkillFile(
+        activeSkill.skill_id,
+        selectedFilePath,
+        draftFileContent
+      )
+      setSelectedFileContent(draftFileContent)
+      setActiveSkill(updated)
+      setEditingFile(false)
+      const fList = await adminApi.listSkillFiles(activeSkill.skill_id)
+      setFiles(fList)
+      setNotice(`已保存 ${selectedFilePath} 并完成规范复检`)
+      load()
+    } catch (e) {
+      setNotice(`保存文件失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSavingFile(false)
     }
   }
 
@@ -774,13 +808,63 @@ export default function SkillsPage() {
                       )
                     })}
                 </div>
-                <div className="lg:col-span-9 min-w-0">
-                  <CodeViewer
-                    code={selectedFileContent}
-                    language={viewerLanguage}
-                    filename={selectedFilePath}
-                    maxHeight="calc(100dvh - 292px)"
-                  />
+                <div className="lg:col-span-9 min-w-0 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <span className="text-xs text-[var(--text-tertiary)]">
+                      当前查看：<span className="font-mono text-white">{selectedFilePath}</span>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {!editingFile ? (
+                        <GlassButton
+                          size="sm"
+                          onClick={() => {
+                            setDraftFileContent(selectedFileContent)
+                            setEditingFile(true)
+                          }}
+                        >
+                          <Edit className="w-3.5 h-3.5" /> 在线编辑文件
+                        </GlassButton>
+                      ) : (
+                        <>
+                          <GlassButton
+                            size="sm"
+                            variant="ghost"
+                            disabled={savingFile}
+                            onClick={() => {
+                              setDraftFileContent(selectedFileContent)
+                              setEditingFile(false)
+                            }}
+                          >
+                            <X className="w-3.5 h-3.5" /> 取消编辑
+                          </GlassButton>
+                          <GlassButton
+                            size="sm"
+                            variant="primary"
+                            disabled={savingFile}
+                            onClick={handleSaveSkillFile}
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            {savingFile ? "保存校验中..." : "保存并重新校验"}
+                          </GlassButton>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {editingFile ? (
+                    <GlassTextarea
+                      mono={!selectedFilePath.toLowerCase().endsWith(".md")}
+                      value={draftFileContent}
+                      onChange={(e) => setDraftFileContent(e.target.value)}
+                      className="min-h-[calc(100dvh-336px)]"
+                    />
+                  ) : (
+                    <CodeViewer
+                      code={selectedFileContent}
+                      language={viewerLanguage}
+                      filename={selectedFilePath}
+                      maxHeight="calc(100dvh - 336px)"
+                    />
+                  )}
                 </div>
               </div>
             )}

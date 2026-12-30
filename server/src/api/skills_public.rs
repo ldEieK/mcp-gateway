@@ -15,7 +15,18 @@ use crate::{
         skills_center::{export_skill_zip, get_skill, list_skill_files, list_skills, read_skill_file_content},
     },
     state::AppState,
+    storage::config_store::load_gateway_settings,
 };
+
+async fn resolve_public_base_url(state: &AppState) -> String {
+    let gw = load_gateway_settings(&state.storage).await;
+    let url = gw.public_base_url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        state.config.public_base_url.trim_end_matches('/').to_string()
+    } else {
+        url.to_string()
+    }
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -88,7 +99,7 @@ async fn public_skills_index(
     .await;
 
     let all = list_skills(&state).await.map_err(AppError::Internal)?;
-    let base = &state.config.public_base_url;
+    let base = resolve_public_base_url(&state).await;
 
     let mut published = Vec::new();
     for sk in all {
@@ -145,7 +156,7 @@ async fn public_skill_manifest(
 
     check_skill_read_permission(&state, &headers, &skill_id, &sk.visibility).await?;
     let files = list_skill_files(&state, &skill_id).await?;
-    let base = &state.config.public_base_url;
+    let base = resolve_public_base_url(&state).await;
 
     Ok(Json(json!({
         "name": sk.name,

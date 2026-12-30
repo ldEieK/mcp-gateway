@@ -8,6 +8,7 @@ export interface McpBackend {
   backend_id: string
   display_name: string
   description: string
+  usage_hint?: string
   tags: string[]
   transport_type: "http" | "sse" | "stdio" | string
   endpoint_url: string
@@ -35,6 +36,7 @@ export interface UpsertBackendInput {
   backend_id: string
   display_name: string
   description: string
+  usage_hint?: string
   tags: string[]
   transport_type: "http" | "sse" | "stdio"
   endpoint_url: string
@@ -78,9 +80,11 @@ export interface AggregatedTool {
   backend_id: string
   backend_display_name: string
   backend_health: string
+  backend_usage_hint?: string
   original_name: string
   gateway_name: string
   description: string
+  custom_description?: string
   input_schema: Record<string, unknown>
   enabled: boolean
   synced_at: string
@@ -294,6 +298,9 @@ export interface GatewaySettings {
   default_backend_timeout_ms: number
   global_rate_limit_rpm: number
   public_base_url: string
+  gateway_instructions?: string
+  expose_skills_as_tools?: boolean
+  auto_append_catalog_to_instructions?: boolean
 }
 
 export interface PythonRuntimeSettings {
@@ -519,6 +526,14 @@ export const adminApi = {
         body: JSON.stringify({ enabled }),
       }
     ),
+  updateToolDescription: (toolId: string, customDescription: string) =>
+    request<{ id: string; custom_description: string }>(
+      `/api/admin/tools/${encodeURIComponent(toolId)}/description`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ custom_description: customDescription }),
+      }
+    ),
   testCallTool: (gatewayToolName: string, args: Record<string, unknown>) =>
     request<{ request_id: string; result: unknown }>("/api/admin/tools/call", {
       method: "POST",
@@ -583,6 +598,11 @@ export const adminApi = {
     request<{ path: string; size_bytes: number; content: string }>(
       `/api/admin/skills/${encodeURIComponent(skillId)}/file-content?path=${encodeURIComponent(path)}`
     ),
+  saveSkillFile: (skillId: string, path: string, content: string) =>
+    request<SkillRecord>(`/api/admin/skills/${encodeURIComponent(skillId)}/file-content`, {
+      method: "PUT",
+      body: JSON.stringify({ path, content }),
+    }),
   listSkillVersions: (skillId: string) =>
     request<SkillVersionEntry[]>(`/api/admin/skills/${encodeURIComponent(skillId)}/versions`),
   revalidateSkill: (skillId: string) =>
@@ -697,7 +717,13 @@ export const adminApi = {
       data_dir: string
       admin_auth_enabled: boolean
       is_default_password?: boolean
+      default_gateway_instructions?: string
     }>("/api/admin/settings"),
+  getInstructionsPreview: () =>
+    request<{
+      effective_instructions: string
+      default_template: string
+    }>("/api/admin/settings/instructions-preview"),
   saveGatewaySettings: (body: GatewaySettings) =>
     request<GatewaySettings>("/api/admin/settings/gateway", {
       method: "PUT",

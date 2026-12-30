@@ -33,6 +33,8 @@ pub struct UpsertBackendInput {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
+    pub usage_hint: String,
+    #[serde(default)]
     pub tags: Vec<String>,
     /// "http" | "sse" | "stdio"
     pub transport_type: String,
@@ -165,6 +167,7 @@ pub async fn list_backends(state: &AppState) -> Result<Vec<McpBackend>> {
         out.push(McpBackend {
             display_name: r.try_get("display_name")?,
             description: r.try_get("description")?,
+            usage_hint: r.try_get::<String, _>("usage_hint").unwrap_or_default(),
             tags: serde_json::from_str(&tags_str).unwrap_or_default(),
             transport_type: r.try_get("transport_type")?,
             endpoint_url: r.try_get("endpoint_url")?,
@@ -312,14 +315,15 @@ pub async fn upsert_backend(
 
     sqlx::query(
         "INSERT INTO mcp_backends (
-            backend_id, display_name, description, tags_json, transport_type,
+            backend_id, display_name, description, usage_hint, tags_json, transport_type,
             endpoint_url, command, args_json, env_encrypted, auth_header_encrypted, custom_headers_encrypted,
             protocol_version, negotiated_protocol, timeout_ms, max_retries, concurrency_limit,
             enabled, health_status, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'unknown', '', ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'unknown', '', ?, ?)
          ON CONFLICT(backend_id) DO UPDATE SET
             display_name = excluded.display_name,
             description = excluded.description,
+            usage_hint = excluded.usage_hint,
             tags_json = excluded.tags_json,
             transport_type = excluded.transport_type,
             endpoint_url = excluded.endpoint_url,
@@ -338,6 +342,7 @@ pub async fn upsert_backend(
     .bind(&backend_id)
     .bind(input.display_name.trim())
     .bind(input.description.trim())
+    .bind(input.usage_hint.trim())
     .bind(serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".to_string()))
     .bind(&transport)
     .bind(input.endpoint_url.trim())
@@ -457,16 +462,17 @@ pub async fn migrate_backend_id(
 
     sqlx::query(
         "INSERT INTO mcp_backends (
-            backend_id, display_name, description, tags_json, transport_type,
+            backend_id, display_name, description, usage_hint, tags_json, transport_type,
             endpoint_url, command, args_json, env_encrypted, auth_header_encrypted, custom_headers_encrypted,
             protocol_version, negotiated_protocol, timeout_ms, max_retries, concurrency_limit,
             enabled, health_status, last_connected_at, last_synced_at, last_error,
             created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&new_id)
     .bind(row.try_get::<String, _>("display_name")?)
     .bind(row.try_get::<String, _>("description")?)
+    .bind(row.try_get::<String, _>("usage_hint").unwrap_or_default())
     .bind(row.try_get::<String, _>("tags_json")?)
     .bind(row.try_get::<String, _>("transport_type")?)
     .bind(row.try_get::<String, _>("endpoint_url")?)
@@ -497,7 +503,7 @@ pub async fn migrate_backend_id(
     .await?;
 
     let tools = sqlx::query(
-        "SELECT original_name, description, input_schema_json, enabled, synced_at FROM mcp_tools WHERE backend_id = ?",
+        "SELECT original_name, description, custom_description, input_schema_json, enabled, synced_at FROM mcp_tools WHERE backend_id = ?",
     )
     .bind(old_id)
     .fetch_all(&mut *tx)
@@ -507,14 +513,15 @@ pub async fn migrate_backend_id(
         let orig: String = t.try_get("original_name")?;
         let new_gw = build_gateway_tool_name(&new_id, &orig);
         sqlx::query(
-            "INSERT INTO mcp_tools (id, backend_id, original_name, gateway_name, description, input_schema_json, enabled, synced_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO mcp_tools (id, backend_id, original_name, gateway_name, description, custom_description, input_schema_json, enabled, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(&new_id)
         .bind(&orig)
         .bind(&new_gw)
         .bind(t.try_get::<String, _>("description")?)
+        .bind(t.try_get::<String, _>("custom_description").unwrap_or_default())
         .bind(t.try_get::<String, _>("input_schema_json")?)
         .bind(t.try_get::<i64, _>("enabled")?)
         .bind(t.try_get::<String, _>("synced_at")?)
@@ -558,13 +565,13 @@ pub async fn list_aggregated_tools(
     only_enabled_backends: bool,
 ) -> Result<Vec<AggregatedTool>> {
     let sql = if only_enabled_backends {
-        "SELECT t.*, b.display_name AS backend_display_name, b.health_status AS backend_health
+        "SELECT t.*, b.display_name AS backend_display_name, b.health_status AS backend_health, b.usage_hint AS backend_usage_hint
          FROM mcp_tools t
          JOIN mcp_backends b ON b.backend_id = t.backend_id
          WHERE b.enabled = 1 AND t.enabled = 1
          ORDER BY t.gateway_name ASC"
     } else {
-        "SELECT t.*, b.display_name AS backend_display_name, b.health_status AS backend_health
+        "SELECT t.*, b.display_name AS backend_display_name, b.health_status AS backend_health, b.usage_hint AS backend_usage_hint
          FROM mcp_tools t
          JOIN mcp_backends b ON b.backend_id = t.backend_id
          ORDER BY t.gateway_name ASC"
@@ -579,9 +586,11 @@ pub async fn list_aggregated_tools(
             backend_id: r.try_get("backend_id")?,
             backend_display_name: r.try_get("backend_display_name")?,
             backend_health: r.try_get("backend_health")?,
+            backend_usage_hint: r.try_get::<String, _>("backend_usage_hint").unwrap_or_default(),
             original_name: r.try_get("original_name")?,
             gateway_name: r.try_get("gateway_name")?,
             description: r.try_get("description")?,
+            custom_description: r.try_get::<String, _>("custom_description").unwrap_or_default(),
             input_schema: serde_json::from_str(&schema_str)
                 .unwrap_or_else(|_| json!({"type":"object","properties":{}})),
             enabled: r.try_get::<i64, _>("enabled")? != 0,
@@ -706,6 +715,24 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
 
             let now = Utc::now().to_rfc3339();
             let mut tx = state.storage.pool.begin().await?;
+
+            // Preserve per-tool `id`, `enabled`, and `custom_description` overrides across re-syncs!
+            let prev_rows = sqlx::query(
+                "SELECT id, original_name, enabled, custom_description FROM mcp_tools WHERE backend_id = ?",
+            )
+            .bind(backend_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut preserved: HashMap<String, (String, i64, String)> = HashMap::new();
+            for pr in prev_rows {
+                if let Ok(orig) = pr.try_get::<String, _>("original_name") {
+                    let pid = pr.try_get::<String, _>("id").unwrap_or_else(|_| Uuid::new_v4().to_string());
+                    let pen = pr.try_get::<i64, _>("enabled").unwrap_or(1);
+                    let pdesc = pr.try_get::<String, _>("custom_description").unwrap_or_default();
+                    preserved.insert(orig, (pid, pen, pdesc));
+                }
+            }
+
             sqlx::query("DELETE FROM mcp_tools WHERE backend_id = ?")
                 .bind(backend_id)
                 .execute(&mut *tx)
@@ -713,19 +740,24 @@ pub async fn run_backend_sync(state: &AppState, backend_id: &str, task_id: &str)
 
             for tool in &raw_tools {
                 let gw_name = build_gateway_tool_name(backend_id, &tool.name);
+                let (tid, tenabled, tcustom_desc) = preserved
+                    .remove(&tool.name)
+                    .unwrap_or_else(|| (Uuid::new_v4().to_string(), 1, String::new()));
                 sqlx::query(
-                    "INSERT INTO mcp_tools (id, backend_id, original_name, gateway_name, description, input_schema_json, enabled, synced_at)
-                     VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+                    "INSERT INTO mcp_tools (id, backend_id, original_name, gateway_name, description, custom_description, input_schema_json, enabled, synced_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
-                .bind(Uuid::new_v4().to_string())
+                .bind(tid)
                 .bind(backend_id)
                 .bind(&tool.name)
                 .bind(&gw_name)
                 .bind(&tool.description)
+                .bind(&tcustom_desc)
                 .bind(
                     serde_json::to_string(&tool.input_schema)
                         .unwrap_or_else(|_| "{}".to_string()),
                 )
+                .bind(tenabled)
                 .bind(&now)
                 .execute(&mut *tx)
                 .await?;
@@ -2127,7 +2159,7 @@ async fn invoke_downstream_tool_once(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record_tool_call_log(
+pub(crate) async fn record_tool_call_log(
     state: &AppState,
     request_id: &str,
     client_name: &str,

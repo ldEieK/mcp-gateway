@@ -52,6 +52,8 @@ struct PortableBackendDef {
     backend_id: String,
     display_name: String,
     description: String,
+    #[serde(default)]
+    usage_hint: String,
     tags: Vec<String>,
     transport_type: String,
     endpoint_url: String,
@@ -148,6 +150,7 @@ pub async fn build_backup_bundle(
                 backend_id: b.backend_id.clone(),
                 display_name: b.display_name.clone(),
                 description: b.description.clone(),
+                usage_hint: b.usage_hint.clone(),
                 tags: b.tags.clone(),
                 transport_type: b.transport_type.clone(),
                 endpoint_url: b.endpoint_url.clone(),
@@ -418,14 +421,15 @@ pub async fn restore_backup_bundle(
             }
             sqlx::query(
                 "INSERT INTO mcp_backends (
-                    backend_id, display_name, description, tags_json, transport_type,
+                    backend_id, display_name, description, usage_hint, tags_json, transport_type,
                     endpoint_url, command, args_json, env_encrypted, auth_header_encrypted,
                     protocol_version, timeout_ms, max_retries, concurrency_limit,
                     enabled, health_status, last_error, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)
                  ON CONFLICT(backend_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     description = excluded.description,
+                    usage_hint = excluded.usage_hint,
                     tags_json = excluded.tags_json,
                     transport_type = excluded.transport_type,
                     endpoint_url = excluded.endpoint_url,
@@ -441,6 +445,7 @@ pub async fn restore_backup_bundle(
             .bind(&b.backend_id)
             .bind(&b.display_name)
             .bind(&b.description)
+            .bind(&b.usage_hint)
             .bind(serde_json::to_string(&b.tags).unwrap_or_else(|_| "[]".to_string()))
             .bind(&b.transport_type)
             .bind(&b.endpoint_url)

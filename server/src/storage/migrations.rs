@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS mcp_backends (
     backend_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    usage_hint TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
     transport_type TEXT NOT NULL DEFAULT 'http',
     endpoint_url TEXT NOT NULL DEFAULT '',
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS mcp_tools (
     original_name TEXT NOT NULL,
     gateway_name TEXT NOT NULL UNIQUE,
     description TEXT NOT NULL DEFAULT '',
+    custom_description TEXT NOT NULL DEFAULT '',
     input_schema_json TEXT NOT NULL DEFAULT '{"type":"object","properties":{}}',
     enabled INTEGER NOT NULL DEFAULT 1,
     synced_at TEXT NOT NULL,
@@ -202,6 +204,21 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
             .execute(pool)
             .await?;
     }
+    if !backend_cols.iter().any(|(_, name)| name == "usage_hint") {
+        sqlx::query("ALTER TABLE mcp_backends ADD COLUMN usage_hint TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+
+    let tool_cols: Vec<(i64, String)> =
+        sqlx::query_as("SELECT cid, name FROM pragma_table_info('mcp_tools')")
+            .fetch_all(pool)
+            .await?;
+    if !tool_cols.iter().any(|(_, name)| name == "custom_description") {
+        sqlx::query("ALTER TABLE mcp_tools ADD COLUMN custom_description TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
 
     let task_cols: Vec<(i64, String)> =
         sqlx::query_as("SELECT cid, name FROM pragma_table_info('background_tasks')")
@@ -219,6 +236,13 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
 
     sqlx::query(
         "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (5, 'multi_protocol_negotiation_schema', ?)",
+    )
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (6, 'add_prompt_instructions_and_tool_hints', ?)",
     )
     .bind(&now)
     .execute(pool)

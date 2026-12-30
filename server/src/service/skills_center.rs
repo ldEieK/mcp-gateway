@@ -1370,6 +1370,96 @@ pub async fn read_skill_file_content(
         .map_err(|e| AppError::Internal(e.into()))
 }
 
+/// Safely creates or updates a text file inside an existing skill directory (`SKILL.md`, `references/*.md`, etc.),
+/// validates Agent Skills frontmatter and directory integrity, and bumps version metadata cleanly.
+pub async fn write_skill_file_content(
+    state: &AppState,
+    skill_id: &str,
+    rel_path: &str,
+    content: &str,
+) -> AppResult<SkillRecord> {
+    let skill_id = validate_skill_id(skill_id)?;
+    let safe_rel = sanitize_relative_path(rel_path)?;
+    let safe_rel_str = safe_rel.to_string_lossy().replace('\\', "/");
+    let lower = safe_rel_str.to_ascii_lowercase();
+    if DISALLOWED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return Err(AppError::BadRequest(format!(
+            "安全限制：不允许写入二进制可执行文件后缀 `{safe_rel_str}`"
+        )));
+    }
+
+    let root = clean_canonicalize(state.config.skills_dir().join(&skill_id))
+        .map_err(|_| AppError::NotFound(format!("技能 `{skill_id}` 不存在")))?;
+
+    if safe_rel_str == "SKILL.md" {
+        let mut issues = Vec::new();
+        let (fm, _) = parse_yaml_frontmatter(content, &mut issues);
+        let errs: Vec<String> = issues
+            .into_iter()
+            .filter(|i| i.severity == "error")
+            .map(|i| i.message)
+            .collect();
+        if !errs.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "SKILL.md Frontmatter 校验未通过：{}",
+                errs.join("；")
+            )));
+        }
+        if fm.name.trim().is_empty() || fm.description.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "`SKILL.md` Frontmatter 必须包含非空的 `name` 与 `description`".to_string(),
+            ));
+        }
+    }
+
+    let target = root.join(&safe_rel);
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+        let canon_parent = clean_canonicalize(parent)
+            .map_err(|e| AppError::Internal(e.into()))?;
+        if !canon_parent.starts_with(&root) {
+            return Err(AppError::Forbidden("文件路径超出当前技能目录边界".to_string()));
+        }
+    }
+
+    tokio::fs::write(&target, content.as_bytes())
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    if safe_rel_str == "SKILL.md" {
+        let mut issues = Vec::new();
+        let (fm, _) = parse_yaml_frontmatter(content, &mut issues);
+        let cur = get_skill(state, &skill_id)
+            .await
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::NotFound(skill_id.clone()))?;
+        let next_ver = fm
+            .version
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| cur.version.clone());
+        let next_desc = if fm.description.trim().is_empty() {
+            cur.description
+        } else {
+            fm.description.trim().to_string()
+        };
+        sqlx::query("UPDATE skills SET description = ?, version = ?, updated_at = ? WHERE skill_id = ?")
+            .bind(&next_desc)
+            .bind(next_ver.trim())
+            .bind(Utc::now().to_rfc3339())
+            .bind(&skill_id)
+            .execute(&state.storage.pool)
+            .await?;
+    }
+
+    let updated = revalidate_skill(state, &skill_id).await?;
+    state.broadcast_mcp_notification("notifications/resources/list_changed");
+    state.broadcast_mcp_notification("notifications/prompts/list_changed");
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
+    Ok(updated)
+}
+
 /// Packages a single skill into a clean, standard Agent Skills `.zip` archive
 /// (preserving `<skill_id>/SKILL.md`, `scripts/`, `references/`, `assets/` with zero internal management secrets).
 pub async fn export_skill_zip(state: &AppState, skill_id: &str) -> AppResult<Vec<u8>> {

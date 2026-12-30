@@ -9,6 +9,7 @@ import {
   GlassModal,
   GlassSelect,
   GlassSwitch,
+  GlassTextarea,
   GlassToast,
 } from "@/components/glass"
 import {
@@ -87,6 +88,7 @@ const EMPTY_FORM: UpsertBackendInput = {
   backend_id: "",
   display_name: "",
   description: "",
+  usage_hint: "",
   tags: [],
   transport_type: "http",
   endpoint_url: "http://127.0.0.1:3001/mcp",
@@ -163,6 +165,7 @@ export default function BackendsPage() {
       backend_id: b.backend_id,
       display_name: b.display_name,
       description: b.description,
+      usage_hint: b.usage_hint || "",
       tags: b.tags,
       transport_type: b.transport_type === "stdio" ? "stdio" : b.transport_type === "sse" ? "sse" : "http",
       endpoint_url: b.endpoint_url,
@@ -489,6 +492,9 @@ export default function BackendsPage() {
                       </span>
                     </div>
                     <p className="text-xs text-[var(--text-tertiary)] truncate">{b.display_name}</p>
+                    {b.description && (
+                      <p className="text-[11px] text-[var(--text-muted)] truncate">{b.description}</p>
+                    )}
 
                   </div>
                 ),
@@ -685,6 +691,30 @@ export default function BackendsPage() {
                   placeholder="如：GitHub 官方 MCP 服务"
                   value={form.display_name}
                   onChange={(e) => setForm({ ...form, display_name: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                  后端服务简介（管理台列表展示）
+                </label>
+                <GlassInput
+                  placeholder="如：HAR 抓包流量逆向分析服务（SQLite 缓存 · 17 个逆向工具）"
+                  value={form.description}
+                  onChange={(e) => setForm({ ...form, description: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-theme mb-1.5">
+                  AI 路由调用提示词（自动汇总进网关 <span className="font-mono">initialize.instructions</span>）
+                </label>
+                <GlassTextarea
+                  rows={2}
+                  placeholder="告诉 AI 何时应优先使用此后端的工具集，或何时应改用其他技能/工具..."
+                  value={form.usage_hint || ""}
+                  onChange={(e) => setForm({ ...form, usage_hint: e.target.value })}
                 />
               </div>
             </div>

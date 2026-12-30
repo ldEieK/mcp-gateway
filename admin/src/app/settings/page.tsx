@@ -9,6 +9,7 @@ import {
   GlassInput,
   GlassSelect,
   GlassSwitch,
+  GlassTextarea,
   GlassToast,
 } from "@/components/glass"
 import {
@@ -86,6 +87,9 @@ const DEFAULT_GW: GatewaySettings = {
   default_backend_timeout_ms: 30000,
   global_rate_limit_rpm: 600,
   public_base_url: "http://127.0.0.1:8080",
+  gateway_instructions: "",
+  expose_skills_as_tools: true,
+  auto_append_catalog_to_instructions: true,
 }
 
 const DEFAULT_PY: PythonRuntimeSettings = {
@@ -129,6 +133,8 @@ export default function SettingsPage() {
   const [resetAllConfirmOpen, setResetAllConfirmOpen] = useState(false)
 
   const [gw, setGw] = useState<GatewaySettings>(DEFAULT_GW)
+  const [defaultInstructionsTpl, setDefaultInstructionsTpl] = useState("")
+  const [effectiveInstructionsPreview, setEffectiveInstructionsPreview] = useState("")
   const [originsText, setOriginsText] = useState("")
   const [py, setPy] = useState<PythonRuntimeSettings>(DEFAULT_PY)
   const [dataDir, setDataDir] = useState("./data")
@@ -151,23 +157,43 @@ export default function SettingsPage() {
   const [overwriteConflicts, setOverwriteConflicts] = useState(false)
   const [restoring, setRestoring] = useState(false)
 
+  const refreshInstructionsPreview = () => {
+    adminApi
+      .getInstructionsPreview()
+      .then((p) => {
+        setEffectiveInstructionsPreview(p.effective_instructions || "")
+        if (p.default_template) setDefaultInstructionsTpl(p.default_template)
+      })
+      .catch(() => {})
+  }
+
   useEffect(() => {
     if (typeof window !== "undefined") {
       const tab = new URLSearchParams(window.location.search).get("tab")
-      if (tab && ["gateway", "python", "backup", "appearance"].includes(tab)) {
+      if (tab && ["gateway", "prompts", "python", "backup", "appearance"].includes(tab)) {
         setActiveTab(tab)
       }
     }
     adminApi
       .getSettings()
       .then((res) => {
-        setGw(res.gateway)
+        setGw({
+          ...DEFAULT_GW,
+          ...res.gateway,
+          expose_skills_as_tools: res.gateway.expose_skills_as_tools ?? true,
+          auto_append_catalog_to_instructions:
+            res.gateway.auto_append_catalog_to_instructions ?? true,
+        })
+        if (res.default_gateway_instructions) {
+          setDefaultInstructionsTpl(res.default_gateway_instructions)
+        }
         setOriginsText((res.gateway.allowed_origins || []).join(", "))
         setPy(res.python)
         setDataDir(res.data_dir)
         setIsDefaultPassword(Boolean(res.is_default_password))
       })
       .catch(() => {})
+    refreshInstructionsPreview()
   }, [])
 
   const handleChangeAdminPassword = async () => {
@@ -243,7 +269,8 @@ export default function SettingsPage() {
       }
       const saved = await adminApi.saveGatewaySettings(next)
       setGw(saved)
-      setNotice("MCP 网关协议与安全策略已加密保存并即时生效")
+      refreshInstructionsPreview()
+      setNotice("MCP 网关策略与 AI 提示词设置已加密保存并即时生效")
     } catch (e) {
       setNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -312,6 +339,7 @@ export default function SettingsPage() {
 
   const tabs = [
     { id: "gateway", name: "HTTP / 协议与安全", icon: Shield },
+    { id: "prompts", name: "AI 提示词与技能暴露", icon: Sparkles },
     { id: "python", name: "Python 3 运行策略", icon: Terminal },
     { id: "backup", name: "备份恢复与跨环境迁移", icon: Archive },
     { id: "appearance", name: "外观与毛玻璃", icon: Palette },
@@ -567,6 +595,93 @@ export default function SettingsPage() {
                 </div>
               </GlassCard>
               </>
+            )}
+
+            {activeTab === "prompts" && (
+              <div className="space-y-6">
+                <GlassCard className="p-6 space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-lg font-medium text-white">
+                        AI 客户端握手提示词与技能工具桥接
+                      </h3>
+                      <p className="text-xs text-[var(--text-muted)] mt-0.5 leading-relaxed">
+                        任何连接本网关的 AI 客户端（包括 Cloudflare MCP Portal、Claude、Gemini、Cursor、Codex）在握手时都会收到{" "}
+                        <span className="font-mono text-sky-300">initialize.result.instructions</span>{" "}
+                        全局提示词。开启技能工具暴露后，仅支持{" "}
+                        <span className="font-mono text-sky-300">tools/list</span>{" "}
+                        的聚合平台也能直接读取后台维护的{" "}
+                        <span className="font-mono text-emerald-300">SKILL.md</span> 规范。
+                      </p>
+                    </div>
+                    <GlassButton
+                      size="sm"
+                      onClick={() => {
+                        if (defaultInstructionsTpl) {
+                          setGw({ ...gw, gateway_instructions: defaultInstructionsTpl })
+                          setNotice("已填入推荐默认提示词模板，点击下方「保存 AI 提示词策略」即可生效")
+                        }
+                      }}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> 填充推荐规范模板
+                    </GlassButton>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <GlassSwitch
+                      checked={gw.expose_skills_as_tools ?? true}
+                      onCheckedChange={(v) => setGw({ ...gw, expose_skills_as_tools: v })}
+                      label="将后台 Agent Skills 作为标准 MCP 工具暴露 (skills_list / skills_read)"
+                      description="兼容 Cloudflare MCP Portal 等不转发 MCP Resources/Prompts 的客户端，使 AI 可随时读取 ssh-skill、har-analysis 等完整技能文档"
+                    />
+                    <GlassSwitch
+                      checked={gw.auto_append_catalog_to_instructions ?? true}
+                      onCheckedChange={(v) =>
+                        setGw({ ...gw, auto_append_catalog_to_instructions: v })
+                      }
+                      label="自动在握手提示词末尾附加已启用后端调用提示与技能目录摘要"
+                      description="开启后，修改后端「AI 路由调用提示」或新增/更新技能时无需手动改写全局提示词，AI 握手时自动获取最新清单"
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-xs text-theme">
+                      全局核心调用规范提示词（留空则自动使用内置默认规范模板；请勿包含自定义{" "}
+                      <span className="font-mono">skill://</span> 链接以免被第三方 Portal 过滤）
+                    </label>
+                    <GlassTextarea
+                      rows={12}
+                      value={gw.gateway_instructions ?? ""}
+                      onChange={(e) => setGw({ ...gw, gateway_instructions: e.target.value })}
+                      placeholder="在此编写下发给 AI 的工具选择与技能使用强制规范（如 HAR 分析必须走 har_* 工具、连接远程服务器必须走 ssh-skill 并首次连接命名保存别名）..."
+                    />
+                  </div>
+
+                  <GlassButton variant="primary" onClick={handleSaveGateway} disabled={saving}>
+                    <Save className="w-4 h-4" /> {saving ? "保存中..." : "保存 AI 提示词策略"}
+                  </GlassButton>
+                </GlassCard>
+
+                <GlassCard className="p-6 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-medium text-white">
+                        实际下发给 AI 客户端的完整提示词实时预览
+                      </h4>
+                      <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                        以下为保存后客户端在 <span className="font-mono">initialize</span> /{" "}
+                        <span className="font-mono">server/discover</span> 中实际收到的最终合并内容
+                      </p>
+                    </div>
+                    <GlassButton size="sm" onClick={refreshInstructionsPreview}>
+                      <RotateCcw className="w-3.5 h-3.5" /> 刷新预览
+                    </GlassButton>
+                  </div>
+                  <div className="rounded-xl bg-black/35 border border-white/[0.08] p-4 text-xs text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed max-h-[380px] overflow-y-auto">
+                    {effectiveInstructionsPreview || "正在加载提示词预览..."}
+                  </div>
+                </GlassCard>
+              </div>
             )}
 
             {activeTab === "python" && (

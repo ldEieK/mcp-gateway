@@ -24,7 +24,7 @@ use crate::{
         error::{ApiResponse, AppError, AppResult},
         CryptoService,
     },
-    domain::{GatewaySettings, PythonRuntimeSettings},
+    domain::{GatewaySettings, PythonRuntimeSettings, DEFAULT_GATEWAY_INSTRUCTIONS},
     protocol::McpProtocol,
     service::{
         audit::{list_api_tokens, list_audit_logs, record_audit},
@@ -44,7 +44,7 @@ use crate::{
             check_github_skill_diff, delete_skill, export_skill_zip, get_skill,
             import_server_local_dir, import_uploaded_files, import_zip_archive, list_skill_files,
             list_skill_versions, list_skills, read_skill_file_content, revalidate_skill,
-            spawn_github_import_task, GitHubImportRequest,
+            spawn_github_import_task, write_skill_file_content, GitHubImportRequest,
         },
         tasks::{archive_completed_tasks, archive_task, cancel_task, get_task, list_tasks},
     },
@@ -85,6 +85,10 @@ pub fn router() -> Router<AppState> {
         // Aggregated Tools
         .route("/api/admin/tools", get(api_list_tools))
         .route("/api/admin/tools/:tool_id/toggle", patch(api_toggle_tool))
+        .route(
+            "/api/admin/tools/:tool_id/description",
+            patch(api_update_tool_description),
+        )
         .route("/api/admin/tools/call", post(api_test_call_tool))
         .route("/api/admin/tool-calls", get(api_list_tool_calls))
         // Skills Center
@@ -110,7 +114,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/skills/:skill_id/files", get(api_list_skill_files))
         .route(
             "/api/admin/skills/:skill_id/file-content",
-            get(api_read_skill_file),
+            get(api_read_skill_file).put(api_write_skill_file),
         )
         .route(
             "/api/admin/skills/:skill_id/versions",
@@ -164,6 +168,10 @@ pub fn router() -> Router<AppState> {
         // System Settings & Migration Backup/Restore
         .route("/api/admin/auth/password", put(api_change_admin_password))
         .route("/api/admin/settings", get(api_get_settings))
+        .route(
+            "/api/admin/settings/instructions-preview",
+            get(api_get_instructions_preview),
+        )
         .route("/api/admin/settings/gateway", put(api_save_gateway_settings))
         .route("/api/admin/settings/python", put(api_save_python_settings))
         .route("/api/admin/system/restart", post(api_restart_server))
@@ -405,7 +413,44 @@ async fn api_toggle_tool(
         .bind(&tool_id)
         .execute(&state.storage.pool)
         .await?;
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
     Ok(ApiResponse::ok(json!({ "id": tool_id, "enabled": body.enabled })))
+}
+
+#[derive(Deserialize)]
+struct UpdateToolDescBody {
+    #[serde(default)]
+    custom_description: String,
+}
+
+async fn api_update_tool_description(
+    State(state): State<AppState>,
+    Path(tool_id): Path<String>,
+    Json(body): Json<UpdateToolDescBody>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let trimmed = body.custom_description.trim().to_string();
+    let res = sqlx::query("UPDATE mcp_tools SET custom_description = ? WHERE id = ?")
+        .bind(&trimmed)
+        .bind(&tool_id)
+        .execute(&state.storage.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("工具 `{tool_id}` 不存在")));
+    }
+    record_audit(
+        &state.storage,
+        "admin",
+        "tool.update_description",
+        "mcp_tool",
+        &tool_id,
+        &json!({ "has_custom_description": !trimmed.is_empty() }),
+    )
+    .await;
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
+    Ok(ApiResponse::ok(json!({
+        "id": tool_id,
+        "custom_description": trimmed,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -686,6 +731,30 @@ async fn api_read_skill_file(
         "size_bytes": bytes.len(),
         "content": content,
     })))
+}
+
+#[derive(Deserialize)]
+struct WriteSkillFileBody {
+    path: String,
+    content: String,
+}
+
+async fn api_write_skill_file(
+    State(state): State<AppState>,
+    Path(skill_id): Path<String>,
+    Json(body): Json<WriteSkillFileBody>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let updated = write_skill_file_content(&state, &skill_id, &body.path, &body.content).await?;
+    record_audit(
+        &state.storage,
+        "admin",
+        "skill.file_update",
+        "skill",
+        &skill_id,
+        &json!({ "path": body.path, "bytes": body.content.len() }),
+    )
+    .await;
+    Ok(ApiResponse::ok(json!(updated)))
 }
 
 async fn api_list_skill_versions(
@@ -1211,6 +1280,18 @@ async fn api_get_settings(State(state): State<AppState>) -> AppResult<Json<ApiRe
         "data_dir": state.config.data_dir.to_string_lossy(),
         "admin_auth_enabled": true,
         "is_default_password": is_default_password,
+        "default_gateway_instructions": DEFAULT_GATEWAY_INSTRUCTIONS,
+    })))
+}
+
+async fn api_get_instructions_preview(
+    State(state): State<AppState>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let gw = load_gateway_settings(&state.storage).await;
+    let effective = super::mcp::build_effective_gateway_instructions(&state, &gw, None).await;
+    Ok(ApiResponse::ok(json!({
+        "effective_instructions": effective,
+        "default_template": DEFAULT_GATEWAY_INSTRUCTIONS,
     })))
 }
 
@@ -1239,6 +1320,7 @@ async fn api_save_gateway_settings(
     )
     .await
     .map_err(AppError::Internal)?;
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
     record_audit(
         &state.storage,
         "admin",
