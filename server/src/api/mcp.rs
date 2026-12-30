@@ -23,8 +23,37 @@ use crate::{
 const SKILL_URI_SCHEME: &str = "skill://";
 const DEFAULT_CACHE_TTL_MS: u64 = 60_000;
 
+const LEGACY_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_LEGACY_VERSION: &str = "2025-11-25";
+
 pub fn router() -> Router<AppState> {
-    Router::new().route("/mcp", post(handle_mcp_post).get(handle_mcp_get))
+    Router::new().route(
+        "/mcp",
+        post(handle_mcp_post)
+            .get(handle_mcp_get)
+            .delete(handle_mcp_delete),
+    )
+}
+
+async fn handle_mcp_delete(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let gw = load_gateway_settings(&state.storage).await;
+    if let Err(resp) = validate_origin_and_host(&headers, &gw.allowed_origins) {
+        return resp;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn infer_proto_from_session_id(headers: &HeaderMap) -> Option<String> {
+    let sid = headers.get("mcp-session-id")?.to_str().ok()?.trim();
+    if let Some(rest) = sid.strip_prefix("legacy_") {
+        for ver in LEGACY_MCP_VERSIONS {
+            if rest.starts_with(ver) {
+                return Some((*ver).to_string());
+            }
+        }
+        return Some(DEFAULT_LEGACY_VERSION.to_string());
+    }
+    None
 }
 
 async fn handle_mcp_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -184,7 +213,10 @@ async fn handle_mcp_post(
         }
     }
 
-    let effective_proto = header_proto.unwrap_or_else(|| gw.default_protocol_version.clone());
+    let session_proto = infer_proto_from_session_id(&headers);
+    let effective_proto = header_proto
+        .or(session_proto)
+        .unwrap_or_else(|| gw.default_protocol_version.clone());
 
     // Handle batch or single JSON-RPC 2.0 message
     if let Some(arr) = payload.as_array() {
@@ -196,6 +228,7 @@ async fn handle_mcp_post(
                 &client_name,
                 &effective_proto,
                 gw.enable_legacy_mcp_compat,
+                gw.require_mcp_token,
                 verified_skill_token.as_ref(),
             )
             .await
@@ -221,24 +254,24 @@ async fn handle_mcp_post(
         &client_name,
         &effective_proto,
         gw.enable_legacy_mcp_compat,
+        gw.require_mcp_token,
         verified_skill_token.as_ref(),
     )
     .await
     {
         Some(res_json) => {
             let method = payload.get("method").and_then(|m| m.as_str()).unwrap_or("");
-            let is_legacy_init = method == "initialize"
-                && res_json
+            let is_legacy_init = method == "initialize" && res_json.get("result").is_some();
+
+            let negotiated = if method == "server/discover" {
+                "2026-07-28".to_string()
+            } else {
+                res_json
                     .pointer("/result/protocolVersion")
                     .and_then(|v| v.as_str())
-                    .map(|v| v != "2026-07-28")
-                    .unwrap_or(false);
-
-            let negotiated = res_json
-                .pointer("/result/protocolVersion")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&effective_proto)
-                .to_string();
+                    .unwrap_or(&effective_proto)
+                    .to_string()
+            };
 
             let mut resp = (StatusCode::OK, Json(res_json)).into_response();
             if let Ok(hv) = HeaderValue::from_str(&negotiated) {
@@ -250,7 +283,7 @@ async fn handle_mcp_post(
                 }
             }
             if is_legacy_init {
-                let sid = format!("legacy_{}", Uuid::new_v4().simple());
+                let sid = format!("legacy_{}_{}", negotiated, Uuid::new_v4().simple());
                 if let Ok(hv) = HeaderValue::from_str(&sid) {
                     resp.headers_mut().insert("Mcp-Session-Id", hv);
                 }
@@ -261,8 +294,8 @@ async fn handle_mcp_post(
     }
 }
 
-fn build_server_capabilities() -> Value {
-    json!({
+fn build_server_capabilities(include_extensions: bool) -> Value {
+    let mut caps = json!({
         "tools": {
             "listChanged": true
         },
@@ -272,13 +305,21 @@ fn build_server_capabilities() -> Value {
         "resources": {
             "subscribe": false,
             "listChanged": true
-        },
-        "extensions": {
-            "io.modelcontextprotocol/skills": {
-                "directoryRead": true
-            }
         }
-    })
+    });
+    if include_extensions {
+        if let Some(obj) = caps.as_object_mut() {
+            obj.insert(
+                "extensions".to_string(),
+                json!({
+                    "io.modelcontextprotocol/skills": {
+                        "directoryRead": true
+                    }
+                }),
+            );
+        }
+    }
+    caps
 }
 
 fn build_server_info() -> Value {
@@ -296,6 +337,7 @@ async fn dispatch_single_rpc(
     client_name: &str,
     effective_proto: &str,
     allow_legacy: bool,
+    require_mcp_token: bool,
     skill_token: Option<&VerifiedClientToken>,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -308,62 +350,63 @@ async fn dispatch_single_rpc(
     let id = id_opt.unwrap_or(Value::Null);
 
     match method {
-        // New MCP 2026-07-28 stateless capability discovery
+        // MCP 2026-07-28 stateless capability discovery (spec-compliant DiscoverResult)
         "server/discover" => {
-            let requested_ver = msg
-                .pointer("/params/_meta/modelcontextprotocol~1protocolVersion")
-                .and_then(|v| v.as_str())
-                .or_else(|| msg.pointer("/params/protocolVersion").and_then(|v| v.as_str()))
-                .unwrap_or(effective_proto);
-
-            let negotiated = if SUPPORTED_MCP_VERSIONS.contains(&requested_ver) {
-                requested_ver
+            let supported_versions: Vec<&str> = if allow_legacy {
+                SUPPORTED_MCP_VERSIONS.to_vec()
             } else {
-                "2026-07-28"
+                vec!["2026-07-28"]
             };
+            let cache_scope = if require_mcp_token { "private" } else { "public" };
 
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "protocolVersion": negotiated,
-                    "capabilities": build_server_capabilities(),
-                    "serverInfo": build_server_info(),
-                    "instructions": GATEWAY_INSTRUCTIONS
+                    "resultType": "complete",
+                    "supportedVersions": supported_versions,
+                    "capabilities": build_server_capabilities(true),
+                    "instructions": GATEWAY_INSTRUCTIONS,
+                    "ttlMs": DEFAULT_CACHE_TTL_MS,
+                    "cacheScope": cache_scope,
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": build_server_info()
+                    }
                 }
             }))
         }
 
         // Legacy MCP initialize handshake (2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05)
         "initialize" => {
+            if !allow_legacy {
+                return Some(jsonrpc_error(
+                    id,
+                    -32601,
+                    "当前网关已禁用旧版 initialize 握手，请使用 MCP 2026-07-28 server/discover",
+                ));
+            }
+
             let requested_ver = msg
                 .pointer("/params/protocolVersion")
                 .and_then(|v| v.as_str())
-                .unwrap_or("2026-07-28");
+                .unwrap_or(DEFAULT_LEGACY_VERSION);
 
-            let negotiated = if requested_ver == "2026-07-28" {
-                "2026-07-28"
-            } else if allow_legacy && SUPPORTED_MCP_VERSIONS.contains(&requested_ver) {
+            // Per MCP spec: echo exact supported legacy version, or fall back to highest supported
+            // legacy initialize version (2025-11-25) so clients can decide compatibility cleanly.
+            let negotiated = if LEGACY_MCP_VERSIONS.contains(&requested_ver) {
                 requested_ver
-            } else if requested_ver > "2026-07-28" {
-                "2026-07-28"
             } else {
-                return Some(jsonrpc_error(
-                    id,
-                    -32602,
-                    &format!(
-                        "不支持的客户端 MCP 协议版本 `{requested_ver}`（网关支持版本: {}）",
-                        SUPPORTED_MCP_VERSIONS.join(", ")
-                    ),
-                ));
+                DEFAULT_LEGACY_VERSION
             };
+
+            let include_extensions = negotiated >= "2025-11-25";
 
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
                     "protocolVersion": negotiated,
-                    "capabilities": build_server_capabilities(),
+                    "capabilities": build_server_capabilities(include_extensions),
                     "serverInfo": build_server_info(),
                     "instructions": GATEWAY_INSTRUCTIONS
                 }
