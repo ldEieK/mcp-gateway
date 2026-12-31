@@ -318,6 +318,8 @@ pub struct DownstreamSession {
     pub session_id: Option<String>,
     pub stateless: bool,
     pub server_info: String,
+    pub server_instructions: String,
+    pub capabilities: Value,
     pub established_at: i64,
 }
 

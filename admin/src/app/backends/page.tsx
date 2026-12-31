@@ -5,6 +5,7 @@ import { PageLayout, DataTable } from "@/components/shared"
 import {
   CodeViewer,
   GlassButton,
+  GlassDrawer,
   GlassInput,
   GlassModal,
   GlassSelect,
@@ -14,8 +15,11 @@ import {
 } from "@/components/glass"
 import {
   adminApi,
+  AggregatedPrompt,
+  BackendDetailData,
   BackendImpactPreview,
   McpBackend,
+  PromptPreviewResponse,
   TestBackendResult,
   UpsertBackendInput,
 } from "@/lib/api"
@@ -37,6 +41,15 @@ import {
   Copy,
   Check,
   AlertCircle,
+  Sparkles,
+  Wrench,
+  FileText,
+  Layers,
+  Play,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  Send,
 } from "lucide-react"
 
 interface HeaderRow {
@@ -46,6 +59,8 @@ interface HeaderRow {
   secret: boolean
   revealed?: boolean
 }
+
+type DetailTabKey = "prompts" | "tools" | "resources" | "protocol"
 
 const AUTH_HEADER_PRESETS = [
   { id: "bearer", label: "Bearer Token", key: "Authorization", value: "Bearer ", secret: true },
@@ -84,11 +99,35 @@ function formatHealthStatus(status: string): { label: string; cls: string } {
   }
 }
 
+function guessSampleArgValue(argName: string): string {
+  const lower = argName.toLowerCase()
+  if (lower.includes("repositories")) {
+    return "https://github.com/owner/repo-a, https://github.com/owner/repo-b"
+  }
+  if (lower.includes("url") || lower.includes("repo")) {
+    return "https://github.com/owner/repo"
+  }
+  if (lower.includes("issue") || lower.includes("pull") || lower.includes("pr")) {
+    return "42"
+  }
+  if (lower === "ref" || lower.includes("branch")) {
+    return "main"
+  }
+  if (lower.includes("feature") || lower.includes("change")) {
+    return "实现后端详情抽屉与技能提示透传"
+  }
+  if (lower.includes("focus")) {
+    return "security and edge cases"
+  }
+  return ""
+}
+
 const EMPTY_FORM: UpsertBackendInput = {
   backend_id: "",
   display_name: "",
   description: "",
   usage_hint: "",
+  passthrough_instructions: true,
   tags: [],
   transport_type: "http",
   endpoint_url: "http://127.0.0.1:3001/mcp",
@@ -127,7 +166,27 @@ export default function BackendsPage() {
   const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({})
   const [errorDetailTarget, setErrorDetailTarget] = useState<McpBackend | null>(null)
 
-  // Delete & ID migration impact preview modals (Planning §4.2 & §4.3)
+  // Backend Detail Drawer state
+  const [detailTarget, setDetailTarget] = useState<McpBackend | null>(null)
+  const [detailData, setDetailData] = useState<BackendDetailData | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailTab, setDetailTab] = useState<DetailTabKey>("prompts")
+  const [toolSearch, setToolSearch] = useState("")
+  const [expandedToolSchemas, setExpandedToolSchemas] = useState<Record<string, boolean>>({})
+
+  // Interactive Prompt & Resource live preview inside Detail Drawer
+  const [expandedPromptId, setExpandedPromptId] = useState<string | null>(null)
+  const [promptArgsMap, setPromptArgsMap] = useState<Record<string, Record<string, string>>>({})
+  const [promptPreviewLoading, setPromptPreviewLoading] = useState<string | null>(null)
+  const [promptPreviewResults, setPromptPreviewResults] = useState<
+    Record<string, PromptPreviewResponse>
+  >({})
+  const [promptPreviewErrors, setPromptPreviewErrors] = useState<Record<string, string>>({})
+
+  const [resourcePreviewLoading, setResourcePreviewLoading] = useState<string | null>(null)
+  const [resourcePreviewMap, setResourcePreviewMap] = useState<Record<string, string>>({})
+
+  // Delete & ID migration impact preview modals
   const [deleteTarget, setDeleteTarget] = useState<McpBackend | null>(null)
   const [impactPreview, setImpactPreview] = useState<BackendImpactPreview | null>(null)
   const [migrateTarget, setMigrateTarget] = useState<McpBackend | null>(null)
@@ -149,6 +208,35 @@ export default function BackendsPage() {
     load()
   }, [])
 
+  const fetchBackendDetail = async (backendId: string, silent = false) => {
+    if (!silent) setDetailLoading(true)
+    try {
+      const res = await adminApi.getBackendDetail(backendId)
+      setDetailData(res)
+      setDetailTarget(res.backend)
+    } catch (e) {
+      setNotice(`加载后端详情失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      if (!silent) setDetailLoading(false)
+    }
+  }
+
+  const openDetail = (b: McpBackend) => {
+    setDetailTarget(b)
+    setDetailData(null)
+    setDetailTab("prompts")
+    setToolSearch("")
+    setExpandedToolSchemas({})
+    setExpandedPromptId(null)
+    setPromptPreviewErrors({})
+    fetchBackendDetail(b.backend_id)
+  }
+
+  const closeDetail = () => {
+    setDetailTarget(null)
+    setDetailData(null)
+  }
+
   const openCreate = () => {
     setEditing(null)
     setForm({ ...EMPTY_FORM })
@@ -166,8 +254,10 @@ export default function BackendsPage() {
       display_name: b.display_name,
       description: b.description,
       usage_hint: b.usage_hint || "",
+      passthrough_instructions: b.passthrough_instructions !== false,
       tags: b.tags,
-      transport_type: b.transport_type === "stdio" ? "stdio" : b.transport_type === "sse" ? "sse" : "http",
+      transport_type:
+        b.transport_type === "stdio" ? "stdio" : b.transport_type === "sse" ? "sse" : "http",
       endpoint_url: b.endpoint_url,
       command: b.command,
       args: b.args,
@@ -183,7 +273,6 @@ export default function BackendsPage() {
       concurrency_limit: b.concurrency_limit,
       enabled: b.enabled,
     })
-    // 编辑模式下默认预置 Bearer 模板，留空则保持服务端已加密的请求头不变
     const existingKeys = b.custom_header_keys || []
     if (existingKeys.length > 0) {
       setHeaderRows(
@@ -242,7 +331,10 @@ export default function BackendsPage() {
 
     const customHeaders: Record<string, string> = {}
     let authHeaderValue = ""
-    if ((form.transport_type === "http" || form.transport_type === "sse") && !form.clear_custom_headers) {
+    if (
+      (form.transport_type === "http" || form.transport_type === "sse") &&
+      !form.clear_custom_headers
+    ) {
       for (const row of headerRows) {
         const k = row.key.trim()
         if (!k || isEmptyPresetValue(row.value)) continue
@@ -297,11 +389,14 @@ export default function BackendsPage() {
     try {
       const payload = buildPayload()
       if (editing) {
-        await adminApi.updateBackend(editing.backend_id, payload)
+        const updated = await adminApi.updateBackend(editing.backend_id, payload)
         setNotice(`已更新后端「${payload.display_name}」`)
+        if (detailTarget && detailTarget.backend_id === editing.backend_id) {
+          fetchBackendDetail(updated.backend_id, true)
+        }
       } else {
         await adminApi.createBackend(payload)
-        setNotice(`已注册后端「${payload.backend_id}」，可点击同步按钮发现远端工具`)
+        setNotice(`已注册后端「${payload.backend_id}」，可点击同步按钮发现远端工具与附带技能提示`)
       }
       setModalOpen(false)
       load()
@@ -312,20 +407,115 @@ export default function BackendsPage() {
     }
   }
 
-  const handleSync = async (b: McpBackend) => {
+  const handleSync = async (b: McpBackend, openTasksPanel = true) => {
     if (syncingIds[b.backend_id]) return
     setSyncingIds((prev) => ({ ...prev, [b.backend_id]: true }))
     try {
       const task = await adminApi.syncBackendTools(b.backend_id)
-      setNotice(`已创建连接测试与工具发现任务 (${task.id})`)
-      window.dispatchEvent(new CustomEvent("mcp-gateway:open-tasks"))
-      setTimeout(() => {
-        load()
-        setSyncingIds((prev) => ({ ...prev, [b.backend_id]: false }))
-      }, 1500)
+      setNotice(`已发起后端握手与工具/技能提示发现任务 (${task.id})`)
+      if (openTasksPanel) {
+        window.dispatchEvent(new CustomEvent("mcp-gateway:open-tasks"))
+      }
+      // Poll task completion briefly so list & open drawer refresh automatically
+      for (let i = 0; i < 12; i++) {
+        await new Promise((r) => setTimeout(r, 900))
+        try {
+          const cur = await adminApi.getTask(task.id)
+          if (cur.status !== "queued" && cur.status !== "running") {
+            break
+          }
+        } catch {
+          break
+        }
+      }
+      await load()
+      if (detailTarget && detailTarget.backend_id === b.backend_id) {
+        await fetchBackendDetail(b.backend_id, true)
+      }
     } catch (e) {
       setNotice(`触发同步失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
       setSyncingIds((prev) => ({ ...prev, [b.backend_id]: false }))
+    }
+  }
+
+  const handleTogglePassthrough = async (b: McpBackend, nextChecked: boolean) => {
+    try {
+      await adminApi.toggleBackendPassthrough(b.backend_id, nextChecked)
+      setNotice(
+        `${nextChecked ? "已开启" : "已关闭"}后端「${b.display_name}」原生指令与附带提示前端透传`
+      )
+      load()
+      if (detailTarget && detailTarget.backend_id === b.backend_id) {
+        fetchBackendDetail(b.backend_id, true)
+      }
+    } catch (e) {
+      setNotice(`更新透传设置失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  const toggleExpandPrompt = (p: AggregatedPrompt) => {
+    if (expandedPromptId === p.id) {
+      setExpandedPromptId(null)
+      return
+    }
+    setExpandedPromptId(p.id)
+    setPromptArgsMap((prev) => {
+      if (prev[p.id]) return prev
+      const defaults: Record<string, string> = {}
+      for (const arg of p.arguments) {
+        defaults[arg.name] = arg.required ? guessSampleArgValue(arg.name) : ""
+      }
+      return { ...prev, [p.id]: defaults }
+    })
+  }
+
+  const runPromptPreview = async (backendId: string, p: AggregatedPrompt) => {
+    setPromptPreviewLoading(p.id)
+    setPromptPreviewErrors((prev) => {
+      const next = { ...prev }
+      delete next[p.id]
+      return next
+    })
+    try {
+      const args = promptArgsMap[p.id] || {}
+      const res = await adminApi.previewBackendPrompt(backendId, p.original_name, args)
+      setPromptPreviewResults((prev) => ({ ...prev, [p.id]: res }))
+    } catch (e) {
+      setPromptPreviewErrors((prev) => ({
+        ...prev,
+        [p.id]: e instanceof Error ? e.message : String(e),
+      }))
+    } finally {
+      setPromptPreviewLoading(null)
+    }
+  }
+
+  const runResourcePreview = async (backendId: string, uri: string) => {
+    if (resourcePreviewMap[uri]) {
+      setResourcePreviewMap((prev) => {
+        const next = { ...prev }
+        delete next[uri]
+        return next
+      })
+      return
+    }
+    setResourcePreviewLoading(uri)
+    try {
+      const res = await adminApi.previewBackendResource(backendId, uri)
+      const contents = Array.isArray((res as { contents?: unknown[] }).contents)
+        ? ((res as { contents: Record<string, unknown>[] }).contents)
+        : [res]
+      const textChunk = contents
+        .map((item) =>
+          typeof item.text === "string" ? item.text : JSON.stringify(item, null, 2)
+        )
+        .join("\n\n")
+      setResourcePreviewMap((prev) => ({ ...prev, [uri]: textChunk }))
+    } catch (e) {
+      setNotice(`读取远端资源失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setResourcePreviewLoading(null)
     }
   }
 
@@ -346,6 +536,9 @@ export default function BackendsPage() {
     try {
       await adminApi.deleteBackend(deleteTarget.backend_id)
       setNotice(`已删除后端「${deleteTarget.backend_id}」及其聚合工具`)
+      if (detailTarget?.backend_id === deleteTarget.backend_id) {
+        closeDetail()
+      }
       setDeleteTarget(null)
       load()
     } catch (e) {
@@ -382,7 +575,7 @@ export default function BackendsPage() {
     setSaving(true)
     try {
       await adminApi.migrateBackendId(migrateTarget.backend_id, newBackendId.trim())
-      setNotice(`后端 ID 已更新为 \`${newBackendId.trim()}\`，工具前缀已同步刷新`)
+      setNotice(`后端 ID 已更新为 ${newBackendId.trim()}，工具与提示模板前缀已同步刷新`)
       setMigrateTarget(null)
       load()
     } catch (e) {
@@ -406,7 +599,15 @@ export default function BackendsPage() {
     return matchQ && matchH
   })
 
-  // Build live masked header preview for the right-hand JSON panel
+  const totalPromptsAndSkills = backends.reduce(
+    (acc, b) =>
+      acc +
+      (b.prompt_count || 0) +
+      (b.remote_skill_count || 0) +
+      (b.server_instructions ? 1 : 0),
+    0
+  )
+
   const previewHeaders: Record<string, string> = {}
   if (form.transport_type === "http" || form.transport_type === "sse") {
     for (const row of headerRows) {
@@ -429,6 +630,17 @@ export default function BackendsPage() {
     }
   }
 
+  const activeDetailBackend = detailData?.backend || detailTarget
+  const filteredDetailTools = (detailData?.tools || []).filter((t) => {
+    const q = toolSearch.trim().toLowerCase()
+    if (!q) return true
+    return (
+      t.gateway_name.toLowerCase().includes(q) ||
+      t.original_name.toLowerCase().includes(q) ||
+      (t.custom_description || t.description).toLowerCase().includes(q)
+    )
+  })
+
   return (
     <div className="pb-8">
       <div className="px-4 sm:px-6 mt-6">
@@ -437,7 +649,7 @@ export default function BackendsPage() {
             {
               title: "已注册后端",
               value: backends.length,
-              subtitle: "稳定 backend_id 命名空间",
+              subtitle: "点击任意行查看工具与技能提示详情",
               icon: Server,
             },
             {
@@ -447,16 +659,16 @@ export default function BackendsPage() {
               icon: CheckCircle2,
             },
             {
-              title: "离线 / 降级",
-              value: backends.filter((b) => b.health_status === "offline" || b.health_status === "degraded").length,
-              subtitle: "故障自动隔离",
-              icon: AlertTriangle,
-            },
-            {
               title: "已同步工具数",
               value: backends.reduce((acc, b) => acc + b.tool_count, 0),
               subtitle: "前缀无冲突聚合",
-              icon: RefreshCw,
+              icon: Wrench,
+            },
+            {
+              title: "附带指令与技能提示",
+              value: totalPromptsAndSkills,
+              subtitle: "自动透传前端客户端",
+              icon: Sparkles,
             },
           ]}
           searchPlaceholder="搜索 backend_id、显示名称或连接地址..."
@@ -478,11 +690,12 @@ export default function BackendsPage() {
             loadingText="正在同步下游 MCP 后端列表..."
             emptyText="尚未接入任何下游 MCP Server，点击右上角「新增 MCP 后端」开始聚合"
             data={filtered.map((b) => ({ ...b, id: b.backend_id }))}
+            onRowClick={(b) => openDetail(b)}
             columns={[
               {
                 key: "backend_id",
                 header: "后端标识 / 显示名称",
-                className: "w-[25%]",
+                className: "w-[24%]",
                 render: (b) => (
                   <div className="space-y-0.5 min-w-0">
                     <div className="flex items-center gap-2">
@@ -490,19 +703,25 @@ export default function BackendsPage() {
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-sky-300 uppercase font-mono">
                         {b.transport_type}
                       </span>
+                      {b.server_info && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-[var(--text-tertiary)] font-mono truncate max-w-[140px]">
+                          {b.server_info}
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-[var(--text-tertiary)] truncate">{b.display_name}</p>
                     {b.description && (
-                      <p className="text-[11px] text-[var(--text-muted)] truncate">{b.description}</p>
+                      <p className="text-[11px] text-[var(--text-muted)] truncate">
+                        {b.description}
+                      </p>
                     )}
-
                   </div>
                 ),
               },
               {
                 key: "endpoint",
                 header: "连接入口与协议",
-                className: "w-[28%]",
+                className: "w-[25%]",
                 render: (b) => (
                   <div className="space-y-0.5 min-w-0">
                     <p className="font-mono text-xs text-[var(--text-secondary)] truncate">
@@ -510,8 +729,14 @@ export default function BackendsPage() {
                         ? `${b.command} ${b.args.join(" ")}`
                         : b.endpoint_url}
                     </p>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      MCP {b.protocol_version === "auto" ? (b.negotiated_protocol ? `自动 (${b.negotiated_protocol})` : "自动协商") : b.protocol_version} · 超时 {b.timeout_ms}ms · 并发上限 {b.concurrency_limit}
+                    <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+                      MCP{" "}
+                      {b.protocol_version === "auto"
+                        ? b.negotiated_protocol
+                          ? `自动 (${b.negotiated_protocol})`
+                          : "自动协商"
+                        : b.protocol_version}{" "}
+                      · 超时 {b.timeout_ms}ms · 并发 {b.concurrency_limit}
                       {b.custom_header_keys && b.custom_header_keys.length > 0
                         ? ` · ${b.custom_header_keys.length} 个鉴权头`
                         : b.has_auth_header
@@ -523,13 +748,18 @@ export default function BackendsPage() {
               },
               {
                 key: "health",
-                header: "健康与工具同步",
-                className: "w-[23%]",
+                header: "健康、工具与附带技能提示",
+                className: "w-[26%]",
                 render: (b) => {
                   const health = formatHealthStatus(b.health_status)
+                  const hasAttachedHints =
+                    Boolean(b.server_instructions) ||
+                    Boolean(b.usage_hint) ||
+                    (b.prompt_count || 0) > 0 ||
+                    (b.remote_skill_count || 0) > 0
                   return (
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span
                           className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium ${health.cls}`}
                         >
@@ -538,11 +768,34 @@ export default function BackendsPage() {
                         <span className="text-xs font-medium tabular-nums text-white">
                           {b.tool_count} 个工具
                         </span>
+                        {(b.prompt_count || 0) > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-200 text-[11px] tabular-nums">
+                            {b.prompt_count} 个提示模板
+                          </span>
+                        )}
+                        {(b.remote_skill_count || 0) > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-200 text-[11px] tabular-nums">
+                            {b.remote_skill_count} 个附带技能
+                          </span>
+                        )}
+                        {b.server_instructions && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 text-[11px]">
+                            含原生指令
+                          </span>
+                        )}
+                        {(b.resource_count || 0) > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-white/10 text-[var(--text-secondary)] text-[11px] tabular-nums">
+                            {b.resource_count} 个资源
+                          </span>
+                        )}
                       </div>
                       {b.last_error ? (
                         <button
                           type="button"
-                          onClick={() => setErrorDetailTarget(b)}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setErrorDetailTarget(b)
+                          }}
                           title="点击查看完整错误详情"
                           className="group flex items-center gap-1.5 max-w-full text-left cursor-pointer"
                         >
@@ -550,13 +803,29 @@ export default function BackendsPage() {
                             {b.last_error}
                           </span>
                           <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 text-red-200 group-hover:bg-red-500/35 transition-colors">
-                            查看详情
+                            查看报错
                           </span>
                         </button>
                       ) : (
-                        <p className="text-[11px] text-[var(--text-muted)] truncate">
-                          前缀: {b.backend_id}_*
-                        </p>
+                        <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)] truncate">
+                          <span>
+                            前缀: <span className="font-mono text-white/75">{b.backend_id}_*</span>
+                          </span>
+                          {hasAttachedHints && (
+                            <span
+                              className={
+                                b.passthrough_instructions !== false
+                                  ? "text-emerald-300/90"
+                                  : "text-amber-300/80"
+                              }
+                            >
+                              ·{" "}
+                              {b.passthrough_instructions !== false
+                                ? "已透传前端"
+                                : "透传已暂停"}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
                   )
@@ -565,32 +834,47 @@ export default function BackendsPage() {
               {
                 key: "enabled",
                 header: "启用",
-                className: "w-[8%]",
+                className: "w-[7%]",
                 render: (b) => (
-                  <GlassSwitch
-                    compact
-                    checked={b.enabled}
-                    onCheckedChange={async (checked) => {
-                      await adminApi.toggleBackend(b.backend_id, checked)
-                      setNotice(`${checked ? "已启用" : "已停用"}后端 ${b.backend_id}`)
-                      load()
-                    }}
-                  />
+                  <div onClick={(e) => e.stopPropagation()} className="inline-flex">
+                    <GlassSwitch
+                      compact
+                      checked={b.enabled}
+                      onCheckedChange={async (checked) => {
+                        await adminApi.toggleBackend(b.backend_id, checked)
+                        setNotice(`${checked ? "已启用" : "已停用"}后端 ${b.backend_id}`)
+                        load()
+                      }}
+                    />
+                  </div>
                 ),
               },
               {
                 key: "actions",
                 header: "操作",
-                className: "w-[16%] text-right",
+                className: "w-[18%] text-right",
                 render: (b) => {
                   const isSyncing = Boolean(syncingIds[b.backend_id])
                   return (
                     <div className="inline-flex items-center justify-end gap-1">
                       <button
                         type="button"
+                        onClick={() => openDetail(b)}
+                        title="查看后端详情（工具清单、原生指令与附带技能提示）"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-xs transition-colors cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>详情</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => handleSync(b)}
                         disabled={isSyncing}
-                        title={isSyncing ? "正在同步..." : "测试连接并同步工具列表"}
+                        title={
+                          isSyncing
+                            ? "正在同步..."
+                            : "测试连接并同步工具、原生指令与附带技能提示"
+                        }
                         className={`p-1.5 rounded-lg transition-all duration-150 cursor-pointer active:scale-90 ${
                           isSyncing
                             ? "bg-emerald-500/25 text-emerald-200 cursor-wait"
@@ -632,12 +916,838 @@ export default function BackendsPage() {
         </PageLayout>
       </div>
 
-      {/* 新增 / 编辑后端弹窗：加宽 7xl 左右均衡结构，内置实时连接测试与完整报错回显 */}
+      {/* 下游 MCP 后端全量详情抽屉：查看工具数、原生指令、附带 Prompt / 远端技能及前端透传预览 */}
+      <GlassDrawer
+        isOpen={Boolean(detailTarget)}
+        onClose={closeDetail}
+        size="xl"
+        title={
+          activeDetailBackend
+            ? `${activeDetailBackend.display_name}`
+            : "MCP 后端详情"
+        }
+        badge={
+          activeDetailBackend ? (
+            <div className="inline-flex items-center gap-1.5 flex-wrap">
+              <span className="px-2 py-0.5 rounded bg-white/10 text-white text-xs font-mono">
+                {activeDetailBackend.backend_id}
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[11px] uppercase font-mono">
+                {activeDetailBackend.transport_type}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                  formatHealthStatus(activeDetailBackend.health_status).cls
+                }`}
+              >
+                {formatHealthStatus(activeDetailBackend.health_status).label}
+              </span>
+            </div>
+          ) : null
+        }
+        subtitle={
+          activeDetailBackend
+            ? `${
+                activeDetailBackend.transport_type === "stdio"
+                  ? `${activeDetailBackend.command} ${activeDetailBackend.args.join(" ")}`
+                  : activeDetailBackend.endpoint_url
+              }${
+                activeDetailBackend.server_info
+                  ? ` · 服务端 ${activeDetailBackend.server_info}`
+                  : ""
+              }${
+                activeDetailBackend.negotiated_protocol
+                  ? ` · 协商协议 ${activeDetailBackend.negotiated_protocol}`
+                  : ""
+              }`
+            : undefined
+        }
+        footer={
+          activeDetailBackend ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 w-full">
+              <div className="text-xs text-[var(--text-muted)]">
+                {activeDetailBackend.last_synced_at
+                  ? `最近同步：${new Date(activeDetailBackend.last_synced_at).toLocaleString("zh-CN")}`
+                  : "尚未执行同步，点击右侧「重新同步能力」拉取最新详情"}
+              </div>
+              <div className="flex items-center gap-2">
+                <GlassButton
+                  size="sm"
+                  onClick={() => handleSync(activeDetailBackend, false)}
+                  disabled={Boolean(syncingIds[activeDetailBackend.backend_id])}
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      syncingIds[activeDetailBackend.backend_id] ? "animate-spin" : ""
+                    }`}
+                  />
+                  {syncingIds[activeDetailBackend.backend_id]
+                    ? "正在探测同步..."
+                    : "重新同步能力"}
+                </GlassButton>
+                <GlassButton
+                  size="sm"
+                  onClick={() => {
+                    const target = activeDetailBackend
+                    openEdit(target)
+                  }}
+                >
+                  <Edit className="w-3.5 h-3.5" /> 编辑配置
+                </GlassButton>
+                <GlassButton size="sm" variant="primary" onClick={closeDetail}>
+                  关闭
+                </GlassButton>
+              </div>
+            </div>
+          ) : undefined
+        }
+      >
+        {detailLoading && !detailData ? (
+          <div className="py-20 flex flex-col items-center justify-center gap-3">
+            <Loader2 className="w-6 h-6 text-theme animate-spin" />
+            <span className="text-xs text-[var(--text-tertiary)]">
+              正在加载后端工具清单、原生指令与附带技能提示...
+            </span>
+          </div>
+        ) : detailData ? (
+          <div className="space-y-5">
+            {/* 顶部 4 维核心能力与透传开关概览卡片 */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1">
+                <span className="text-xs text-[var(--text-muted)] block">聚合工具总数</span>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-xl font-semibold text-white tabular-nums">
+                    {detailData.tools.length}
+                  </span>
+                  <span className="text-xs text-emerald-300 tabular-nums">
+                    {detailData.tools.filter((t) => t.enabled).length} 个已启用
+                  </span>
+                </div>
+                <span className="text-[11px] text-[var(--text-tertiary)] block">
+                  前缀 <span className="font-mono text-white/80">{detailData.backend.backend_id}_*</span>
+                </span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1">
+                <span className="text-xs text-[var(--text-muted)] block">附带技能提示 / 模板</span>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-xl font-semibold text-purple-200 tabular-nums">
+                    {detailData.prompts.length + detailData.remote_skills.length}
+                  </span>
+                  <span className="text-xs text-[var(--text-tertiary)] tabular-nums">
+                    {detailData.prompts.length} 模板 · {detailData.remote_skills.length} 技能
+                  </span>
+                </div>
+                <span className="text-[11px] text-[var(--text-tertiary)] block">
+                  支持 <span className="font-mono">prompts/get</span> 实时调用
+                </span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1">
+                <span className="text-xs text-[var(--text-muted)] block">下游原生介绍指令</span>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-xl font-semibold text-sky-200 tabular-nums">
+                    {detailData.backend.server_instructions
+                      ? `${detailData.backend.server_instructions.length}`
+                      : "0"}
+                  </span>
+                  <span className="text-xs text-[var(--text-tertiary)]">
+                    {detailData.backend.server_instructions ? "字符已捕获" : "下游未提供"}
+                  </span>
+                </div>
+                <span className="text-[11px] text-[var(--text-tertiary)] block">
+                  工具引用自动重写为前缀名
+                </span>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-emerald-500/[0.07] border border-emerald-500/25 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-emerald-200">透传至前端客户端</span>
+                  <GlassSwitch
+                    compact
+                    checked={detailData.backend.passthrough_instructions !== false}
+                    onCheckedChange={(checked) =>
+                      handleTogglePassthrough(detailData.backend, checked)
+                    }
+                  />
+                </div>
+                <p className="text-[11px] text-emerald-100/75 leading-snug">
+                  {detailData.backend.passthrough_instructions !== false
+                    ? "已开启：原生指令、Prompt 模板与资源自动透传至前端 AI"
+                    : "已关闭：仅暴露聚合工具，不透传附带指令与 Prompt"}
+                </p>
+              </div>
+            </div>
+
+            {/* 详情分栏标签页 */}
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.08] pb-2.5">
+              {(
+                [
+                  {
+                    key: "prompts",
+                    label: `附带技能提示与前端透传 (${
+                      detailData.prompts.length +
+                      detailData.remote_skills.length +
+                      (detailData.backend.server_instructions ? 1 : 0)
+                    })`,
+                    icon: Sparkles,
+                  },
+                  {
+                    key: "tools",
+                    label: `聚合工具清单 (${detailData.tools.length})`,
+                    icon: Wrench,
+                  },
+                  {
+                    key: "resources",
+                    label: `附带资源与模板 (${detailData.resources.length})`,
+                    icon: Layers,
+                  },
+                  {
+                    key: "protocol",
+                    label: "协议握手与能力声明",
+                    icon: FileText,
+                  },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon
+                const active = detailTab === tab.key
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setDetailTab(tab.key)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                      active
+                        ? "bg-[rgba(var(--theme-primary-rgb),0.22)] text-white border border-[rgba(var(--theme-primary-rgb),0.45)]"
+                        : "bg-white/[0.03] hover:bg-white/[0.07] text-[var(--text-tertiary)] hover:text-white border border-transparent"
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span className="tabular-nums">{tab.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Tab 1: 附带技能提示与前端透传 */}
+            {detailTab === "prompts" && (
+              <div className="space-y-5">
+                {/* 1. 下游 MCP 原生指令 (initialize.result.instructions) */}
+                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-sky-300 shrink-0" />
+                      <h3 className="text-sm font-semibold text-white">
+                        下游 MCP 后端原生指令与介绍（<span className="font-mono text-xs">initialize.instructions</span>）
+                      </h3>
+                    </div>
+                    {detailData.backend.server_instructions ? (
+                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200">
+                        已自动重写工具前缀并透传
+                      </span>
+                    ) : (
+                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-[var(--text-muted)]">
+                        该后端握手未返回 instructions
+                      </span>
+                    )}
+                  </div>
+
+                  {detailData.backend.server_instructions ? (
+                    <div className="space-y-3">
+                      <div className="space-y-1.5">
+                        <span className="text-xs text-emerald-300 font-medium block">
+                          网关透传给前端的版本（已自动将裸工具名对齐为{" "}
+                          <span className="font-mono">{detailData.backend.backend_id}_*</span> 前缀，防止与网关其他工具混淆）：
+                        </span>
+                        <div className="p-3 rounded-lg bg-emerald-500/[0.06] border border-emerald-500/20 text-xs text-white/90 whitespace-pre-wrap break-words leading-relaxed">
+                          {detailData.rewritten_server_instructions}
+                        </div>
+                      </div>
+
+                      {detailData.rewritten_server_instructions !==
+                        detailData.backend.server_instructions && (
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)] block">
+                            下游服务端原始返回原文：
+                          </span>
+                          <div className="p-2.5 rounded-lg bg-black/30 border border-white/[0.06] text-xs text-[var(--text-tertiary)] whitespace-pre-wrap break-words">
+                            {detailData.backend.server_instructions}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[var(--text-muted)]">
+                      该下游 MCP 服务在 <span className="font-mono">initialize</span> 握手中未附带服务端级{" "}
+                      <span className="font-mono">instructions</span> 字段；你可通过下方的「网关补充路由提示」为其补充调用指引。
+                    </p>
+                  )}
+                </div>
+
+                {/* 2. 网关管理员补充路由提示 (usage_hint) */}
+                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-white">
+                      网关补充路由提示（管理员自定义）
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => openEdit(detailData.backend)}
+                      className="inline-flex items-center gap-1 text-xs text-theme hover:underline cursor-pointer"
+                    >
+                      <Edit className="w-3.5 h-3.5" /> 编辑提示词
+                    </button>
+                  </div>
+                  {detailData.backend.usage_hint ? (
+                    <div className="p-3 rounded-lg bg-black/30 border border-white/[0.06] text-xs text-white/90 whitespace-pre-wrap break-words">
+                      {detailData.backend.usage_hint}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[var(--text-muted)]">
+                      暂未配置网关补充路由提示，可点击右上角「编辑提示词」添加。
+                    </p>
+                  )}
+                </div>
+
+                {/* 3. 下游附带 Prompt 技能模板 (prompts/list + prompts/get) */}
+                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Send className="w-4 h-4 text-purple-300 shrink-0" />
+                      <h3 className="text-sm font-semibold text-white tabular-nums">
+                        下游附带 Prompt 技能模板（{detailData.prompts.length} 个）
+                      </h3>
+                    </div>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      同时通过 <span className="font-mono">prompts/list</span>、<span className="font-mono">prompts/get</span> 与内置 <span className="font-mono">prompts_get</span> 工具透传前端
+                    </span>
+                  </div>
+
+                  {detailData.prompts.length === 0 ? (
+                    <p className="text-xs text-[var(--text-muted)]">
+                      该下游 MCP 服务未声明任何附带 <span className="font-mono">prompts/list</span> 模板。
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {detailData.prompts.map((p) => {
+                        const isExpanded = expandedPromptId === p.id
+                        const previewRes = promptPreviewResults[p.id]
+                        const previewErr = promptPreviewErrors[p.id]
+                        const isRendering = promptPreviewLoading === p.id
+                        const curArgs = promptArgsMap[p.id] || {}
+
+                        return (
+                          <div
+                            key={p.id}
+                            className="rounded-xl border border-white/[0.08] bg-black/25 p-3.5 space-y-2.5"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="space-y-1 min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-mono text-xs font-semibold text-purple-200">
+                                    {p.gateway_name}
+                                  </span>
+                                  {p.title && (
+                                    <span className="text-xs font-medium text-white">
+                                      {p.title}
+                                    </span>
+                                  )}
+                                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/[0.07] text-[var(--text-muted)]">
+                                    原名: <span className="font-mono">{p.original_name}</span>
+                                  </span>
+                                </div>
+                                {p.description && (
+                                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                                    {p.description}
+                                  </p>
+                                )}
+                                {p.arguments.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                    <span className="text-[11px] text-[var(--text-muted)]">
+                                      参数：
+                                    </span>
+                                    {p.arguments.map((arg) => (
+                                      <span
+                                        key={arg.name}
+                                        title={arg.description}
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] ${
+                                          arg.required
+                                            ? "bg-amber-500/15 text-amber-200 border border-amber-500/25"
+                                            : "bg-white/[0.06] text-[var(--text-tertiary)]"
+                                        }`}
+                                      >
+                                        <span className="font-mono">{arg.name}</span>
+                                        <span>{arg.required ? "(必填)" : "(可选)"}</span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleExpandPrompt(p)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-200 text-xs transition-colors cursor-pointer"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>查看提示词内容</span>
+                                </button>
+                                <GlassSwitch
+                                  compact
+                                  checked={p.enabled}
+                                  onCheckedChange={async (checked) => {
+                                    await adminApi.toggleBackendPrompt(
+                                      detailData.backend.backend_id,
+                                      p.id,
+                                      checked
+                                    )
+                                    setNotice(
+                                      `${checked ? "已启用" : "已停用"}提示模板 ${p.gateway_name}`
+                                    )
+                                    fetchBackendDetail(detailData.backend.backend_id, true)
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            {isExpanded && (
+                              <div className="pt-2.5 border-t border-white/[0.08] space-y-3">
+                                {p.arguments.length > 0 && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                    {p.arguments.map((arg) => (
+                                      <div key={arg.name} className="space-y-1">
+                                        <label className="block text-[11px] text-[var(--text-tertiary)]">
+                                          <span className="font-mono text-white/90">{arg.name}</span>{" "}
+                                          {arg.required ? (
+                                            <span className="text-amber-300">(必填)</span>
+                                          ) : (
+                                            <span>(可选)</span>
+                                          )}
+                                          {arg.description ? ` — ${arg.description}` : ""}
+                                        </label>
+                                        <GlassInput
+                                          value={curArgs[arg.name] ?? ""}
+                                          placeholder={
+                                            guessSampleArgValue(arg.name) || `输入 ${arg.name}`
+                                          }
+                                          onChange={(e) =>
+                                            setPromptArgsMap((prev) => ({
+                                              ...prev,
+                                              [p.id]: {
+                                                ...(prev[p.id] || {}),
+                                                [arg.name]: e.target.value,
+                                              },
+                                            }))
+                                          }
+                                          className="h-8 text-xs font-mono"
+                                        />
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] text-[var(--text-muted)]">
+                                    向后端实时发送 <span className="font-mono">prompts/get</span> 请求以预览其生成的完整提示消息：
+                                  </span>
+                                  <GlassButton
+                                    size="sm"
+                                    variant="primary"
+                                    disabled={isRendering}
+                                    onClick={() =>
+                                      runPromptPreview(detailData.backend.backend_id, p)
+                                    }
+                                  >
+                                    {isRendering ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Play className="w-3.5 h-3.5" />
+                                    )}
+                                    {isRendering ? "正在获取..." : "实时渲染提示词"}
+                                  </GlassButton>
+                                </div>
+
+                                {previewErr && (
+                                  <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/30 text-xs text-red-200 break-words">
+                                    {previewErr}
+                                  </div>
+                                )}
+
+                                {previewRes && (
+                                  <div className="space-y-2">
+                                    <span className="text-[11px] text-emerald-300 font-medium block">
+                                      前端收到的完整透传消息内容（{previewRes.rewritten_result.messages?.length || 0} 条消息）：
+                                    </span>
+                                    {(previewRes.rewritten_result.messages || []).map(
+                                      (msg, mIdx) => (
+                                        <div
+                                          key={mIdx}
+                                          className="rounded-lg bg-black/40 border border-white/[0.08] p-3 space-y-1.5"
+                                        >
+                                          <span className="inline-block text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 uppercase font-mono">
+                                            {msg.role || "user"}
+                                          </span>
+                                          <pre className="text-xs text-white/90 whitespace-pre-wrap break-words leading-relaxed">
+                                            {typeof msg.content?.text === "string"
+                                              ? msg.content.text
+                                              : JSON.stringify(msg.content, null, 2)}
+                                          </pre>
+                                        </div>
+                                      )
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 4. 下游附带 SEP-2640 远端技能 (skills/list) */}
+                {detailData.remote_skills.length > 0 && (
+                  <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-white tabular-nums">
+                        下游附带 SEP-2640 远端技能（{detailData.remote_skills.length} 个）
+                      </h3>
+                      <span className="text-[11px] text-teal-300">
+                        已透传至 <span className="font-mono">skills/list</span>、<span className="font-mono">skills/get</span> 与 <span className="font-mono">resources/read</span>
+                      </span>
+                    </div>
+                    <div className="space-y-2.5">
+                      {detailData.remote_skills.map((sk) => {
+                        const loadedContent = resourcePreviewMap[sk.uri]
+                        const isReading = resourcePreviewLoading === sk.uri
+                        return (
+                          <div
+                            key={sk.id}
+                            className="rounded-xl border border-white/[0.08] bg-black/25 p-3.5 space-y-2"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="space-y-1 min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-mono text-xs font-semibold text-teal-200">
+                                    {sk.name}
+                                  </span>
+                                  {sk.version && (
+                                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-200 font-mono">
+                                      v{sk.version}
+                                    </span>
+                                  )}
+                                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                                    包含 {sk.resources.length} 个附属资源文件
+                                  </span>
+                                </div>
+                                <p className="text-[11px] font-mono text-[var(--text-muted)] break-all">
+                                  {sk.uri}
+                                </p>
+                                {sk.description && (
+                                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                                    {sk.description}
+                                  </p>
+                                )}
+                              </div>
+                              <GlassButton
+                                size="sm"
+                                disabled={isReading}
+                                onClick={() =>
+                                  runResourcePreview(detailData.backend.backend_id, sk.uri)
+                                }
+                              >
+                                {isReading ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <FileText className="w-3.5 h-3.5" />
+                                )}
+                                {loadedContent ? "收起 SKILL.md" : "读取远端 SKILL.md"}
+                              </GlassButton>
+                            </div>
+                            {loadedContent && (
+                              <CodeViewer
+                                language="markdown"
+                                filename={`${sk.name}-SKILL.md`}
+                                maxHeight="360px"
+                                defaultWrap
+                                code={loadedContent}
+                              />
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 5. 前端实际接收的握手透传指令片段预览 */}
+                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-emerald-200">
+                      前端客户端实际接收透传片段预览
+                    </h3>
+                    <span className="text-[11px] text-emerald-200/80">
+                      自动汇总进网关 <span className="font-mono">initialize.result.instructions</span>
+                    </span>
+                  </div>
+                  {detailData.effective_passthrough_block ? (
+                    <CodeViewer
+                      language="markdown"
+                      filename={`${detailData.backend.backend_id}-passthrough.md`}
+                      maxHeight="260px"
+                      defaultWrap
+                      code={detailData.effective_passthrough_block}
+                    />
+                  ) : (
+                    <p className="text-xs text-[var(--text-muted)]">
+                      {detailData.backend.passthrough_instructions === false
+                        ? "当前后端已关闭前端透传开关。"
+                        : "当前后端暂无原生指令、路由提示或附带 Prompt 模板。"}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Tab 2: 聚合工具清单 */}
+            {detailTab === "tools" && (
+              <div className="space-y-3.5">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <GlassInput
+                    value={toolSearch}
+                    onChange={(e) => setToolSearch(e.target.value)}
+                    placeholder={`在 ${detailData.tools.length} 个工具中搜索名称或功能介绍...`}
+                    className="pl-9 text-xs"
+                  />
+                </div>
+
+                {filteredDetailTools.length === 0 ? (
+                  <div className="py-12 text-center text-xs text-[var(--text-muted)]">
+                    未找到匹配的工具
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {filteredDetailTools.map((t) => {
+                      const propsObj =
+                        (t.input_schema?.properties as Record<string, unknown> | undefined) || {}
+                      const propNames = Object.keys(propsObj)
+                      const reqNames = Array.isArray(t.input_schema?.required)
+                        ? (t.input_schema.required as string[])
+                        : []
+                      const schemaOpen = Boolean(expandedToolSchemas[t.id])
+                      const effDesc = t.custom_description?.trim() || t.description
+
+                      return (
+                        <div
+                          key={t.id}
+                          className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="space-y-1 min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-mono text-xs font-semibold text-sky-300">
+                                  {t.gateway_name}
+                                </span>
+                                <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/[0.06] text-[var(--text-muted)]">
+                                  原名: <span className="font-mono">{t.original_name}</span>
+                                </span>
+                                {t.custom_description?.trim() && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200">
+                                    含自定义提示覆盖
+                                  </span>
+                                )}
+                                <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                                  {propNames.length} 个参数
+                                  {reqNames.length > 0 ? ` (${reqNames.length} 必填)` : ""}
+                                </span>
+                              </div>
+                              <p className="text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words leading-relaxed">
+                                {effDesc || "（下游未提供工具描述）"}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedToolSchemas((prev) => ({
+                                    ...prev,
+                                    [t.id]: !prev[t.id],
+                                  }))
+                                }
+                                className="text-xs text-[var(--text-tertiary)] hover:text-white px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] transition-colors cursor-pointer"
+                              >
+                                {schemaOpen ? "收起参数" : "参数结构"}
+                              </button>
+                              <GlassSwitch
+                                compact
+                                checked={t.enabled}
+                                onCheckedChange={async (checked) => {
+                                  await adminApi.toggleTool(t.id, checked)
+                                  setNotice(
+                                    `${checked ? "已启用" : "已停用"}工具 ${t.gateway_name}`
+                                  )
+                                  fetchBackendDetail(detailData.backend.backend_id, true)
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          {schemaOpen && (
+                            <CodeViewer
+                              language="json"
+                              filename={`${t.gateway_name}-schema.json`}
+                              maxHeight="260px"
+                              defaultWrap
+                              code={JSON.stringify(t.input_schema, null, 2)}
+                            />
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Tab 3: 附带资源与模板 */}
+            {detailTab === "resources" && (
+              <div className="space-y-2.5">
+                {detailData.resources.length === 0 ? (
+                  <div className="py-12 rounded-xl border border-dashed border-white/[0.1] text-center text-xs text-[var(--text-muted)]">
+                    该下游 MCP 服务未声明任何 <span className="font-mono">resources/list</span> 或{" "}
+                    <span className="font-mono">resources/templates/list</span> 资源。
+                  </div>
+                ) : (
+                  detailData.resources.map((r) => {
+                    const isTemplate = r.kind === "template"
+                    const loaded = resourcePreviewMap[r.uri]
+                    const isReading = resourcePreviewLoading === r.uri
+                    return (
+                      <div
+                        key={r.id}
+                        className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span
+                                className={`text-[11px] px-2 py-0.5 rounded font-medium ${
+                                  isTemplate
+                                    ? "bg-amber-500/20 text-amber-200"
+                                    : "bg-sky-500/20 text-sky-200"
+                                }`}
+                              >
+                                {isTemplate ? "URI 模板" : "静态资源"}
+                              </span>
+                              <span className="text-xs font-medium text-white">
+                                {r.title || r.name || r.uri}
+                              </span>
+                              {r.mime_type && (
+                                <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/[0.06] text-[var(--text-muted)] font-mono">
+                                  {r.mime_type}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs font-mono text-sky-300/90 break-all">{r.uri}</p>
+                            {r.description && (
+                              <p className="text-xs text-[var(--text-secondary)]">
+                                {r.description}
+                              </p>
+                            )}
+                          </div>
+                          {!isTemplate && (
+                            <GlassButton
+                              size="sm"
+                              disabled={isReading}
+                              onClick={() =>
+                                runResourcePreview(detailData.backend.backend_id, r.uri)
+                              }
+                            >
+                              {isReading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                              {loaded ? "收起内容" : "读取内容"}
+                            </GlassButton>
+                          )}
+                        </div>
+                        {loaded && (
+                          <CodeViewer
+                            language={r.mime_type.includes("html") ? "html" : "text"}
+                            filename={r.name || "resource"}
+                            maxHeight="300px"
+                            defaultWrap
+                            code={loaded}
+                          />
+                        )}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            )}
+
+            {/* Tab 4: 协议握手与能力声明 */}
+            {detailTab === "protocol" && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1">
+                    <span className="text-[var(--text-muted)] block">下游服务标识 (serverInfo)</span>
+                    <span className="font-mono text-white block">
+                      {detailData.backend.server_info || "未上报"}
+                    </span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1">
+                    <span className="text-[var(--text-muted)] block">配置策略 / 实际协商版本</span>
+                    <span className="text-white block">
+                      <span className="font-mono">{detailData.backend.protocol_version}</span> →{" "}
+                      <span className="font-mono text-emerald-300">
+                        {detailData.backend.negotiated_protocol || "待握手"}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-1">
+                    <span className="text-[var(--text-muted)] block">超时 / 并发隔离上限</span>
+                    <span className="text-white tabular-nums block">
+                      {detailData.backend.timeout_ms} ms · 并发 {detailData.backend.concurrency_limit} · 重试 {detailData.backend.max_retries}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-[var(--text-secondary)] block">
+                    下游服务端握手声明 Capabilities 原始结构
+                  </span>
+                  <CodeViewer
+                    language="json"
+                    filename={`${detailData.backend.backend_id}-capabilities.json`}
+                    maxHeight="360px"
+                    defaultWrap
+                    code={JSON.stringify(detailData.backend.capabilities || {}, null, 2)}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </GlassDrawer>
+
+      {/* 新增 / 编辑后端弹窗 */}
       <GlassModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
+        closeOnBackdrop={false}
         title={editing ? `编辑 MCP 后端 · ${editing.backend_id}` : "新增下游 MCP 后端"}
-        subtitle="网关将自动按 `{backend_id}_{original_tool_name}` 生成稳定工具名，避免多后端工具重名冲突"
+        subtitle="网关将自动发现下游工具、原生指令与附带 Prompt 模板，并按 `{backend_id}_{name}` 无冲突透传前端"
         size="7xl"
         height="xl"
         footer={
@@ -649,11 +1759,11 @@ export default function BackendsPage() {
             >
               {testing ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" /> 正在握手测试...
+                  <Loader2 className="w-4 h-4 animate-spin" /> 正在握手探测...
                 </>
               ) : (
                 <>
-                  <PlugZap className="w-4 h-4 text-emerald-300" /> 测试连接
+                  <PlugZap className="w-4 h-4 text-emerald-300" /> 测试连接与能力发现
                 </>
               )}
             </GlassButton>
@@ -671,7 +1781,7 @@ export default function BackendsPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
                 <label className="block text-xs text-theme mb-1.5">
-                  后端 ID / 工具前缀 (`backend_id`)
+                  后端 ID / 工具前缀 (<span className="font-mono">backend_id</span>)
                 </label>
                 <GlassInput
                   placeholder="如：github / filesystem / fetch"
@@ -681,7 +1791,7 @@ export default function BackendsPage() {
                 {editing && form.backend_id.trim() !== editing.backend_id && (
                   <p className="mt-1 text-[11px] text-amber-300/90">
                     保存后将把前缀由 <code className="font-mono">{editing.backend_id}_</code> 迁移为{" "}
-                    <code className="font-mono">{form.backend_id.trim() || "?"}_</code>，并同步更新该后端的工具前缀
+                    <code className="font-mono">{form.backend_id.trim() || "?"}_</code>
                   </p>
                 )}
               </div>
@@ -708,13 +1818,30 @@ export default function BackendsPage() {
               </div>
               <div>
                 <label className="block text-xs text-theme mb-1.5">
-                  AI 路由调用提示词（自动汇总进网关 <span className="font-mono">initialize.instructions</span>）
+                  网关补充 AI 路由提示词（与下游原生指令一同汇总进网关 <span className="font-mono">initialize.instructions</span>）
                 </label>
                 <GlassTextarea
                   rows={2}
                   placeholder="告诉 AI 何时应优先使用此后端的工具集，或何时应改用其他技能/工具..."
                   value={form.usage_hint || ""}
                   onChange={(e) => setForm({ ...form, usage_hint: e.target.value })}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-emerald-500/[0.06] border border-emerald-500/20">
+                <div className="space-y-0.5 min-w-0">
+                  <span className="text-xs font-medium text-white block">
+                    自动透传后端附带技能提示与原生介绍（推荐开启）
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)] block">
+                    将该后端握手返回的原生 <span className="font-mono">instructions</span>、附带 <span className="font-mono">prompts</span> 模板与资源完整透传给前端客户端
+                  </span>
+                </div>
+                <GlassSwitch
+                  compact
+                  checked={form.passthrough_instructions !== false}
+                  onCheckedChange={(checked) =>
+                    setForm({ ...form, passthrough_instructions: checked })
+                  }
                 />
               </div>
             </div>
@@ -731,7 +1858,8 @@ export default function BackendsPage() {
                     {
                       value: "http",
                       label: "远程 Streamable HTTP MCP",
-                      description: "支持 2025-03-26 ~ 2026-07-28（自动模式下可自适应探测 HTTP+SSE）",
+                      description:
+                        "支持 2025-03-26 ~ 2026-07-28（自动模式下可自适应探测 HTTP+SSE）",
                     },
                     {
                       value: "sse",
@@ -755,7 +1883,8 @@ export default function BackendsPage() {
                     {
                       value: "auto",
                       label: "自动握手协商 (推荐 · 自适应下游版本)",
-                      description: "按服务端 initialize / discover 响应自动采纳匹配的协议版本与会话",
+                      description:
+                        "按服务端 initialize / discover 响应自动采纳最新协议与附带技能扩展",
                     },
                     { value: "2026-07-28", label: "固定 2026-07-28 (Streamable HTTP)" },
                     { value: "2025-11-25", label: "固定 2025-11-25 (含 Extensions 能力)" },
@@ -778,7 +1907,6 @@ export default function BackendsPage() {
                   />
                 </div>
 
-                {/* HTTP 鉴权与自定义请求头 */}
                 <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
@@ -862,7 +1990,9 @@ export default function BackendsPage() {
                                     : "输入请求头值或 API Key"
                                 }
                                 value={row.value}
-                                onChange={(e) => updateHeaderRow(row.id, { value: e.target.value })}
+                                onChange={(e) =>
+                                  updateHeaderRow(row.id, { value: e.target.value })
+                                }
                                 className="font-mono text-xs h-9 pr-9"
                               />
                               <button
@@ -894,7 +2024,8 @@ export default function BackendsPage() {
                         ))
                       )}
                       <p className="text-[11px] text-[var(--text-muted)]">
-                        提示：默认已预填 <code className="font-mono text-white/80">Bearer </code>（含尾部空格），直接在其后粘贴密钥即可；若不需要鉴权可留空或点击右侧 × 移除。
+                        提示：默认已预填 <code className="font-mono text-white/80">Bearer </code>
+                        （含尾部空格），直接在其后粘贴密钥即可；若不需要鉴权可留空或点击右侧 × 移除。
                       </p>
                     </div>
                   )}
@@ -922,7 +2053,7 @@ export default function BackendsPage() {
                 </div>
                 <div>
                   <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
-                    加密环境变量（每行一个 `KEY=VALUE`，不明文落盘或进入导出包）
+                    加密环境变量（每行一个 <span className="font-mono">KEY=VALUE</span>，不明文落盘或进入导出包）
                   </label>
                   <textarea
                     rows={3}
@@ -977,18 +2108,27 @@ export default function BackendsPage() {
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-medium">
+                  <div className="flex items-center gap-2 text-xs font-medium flex-wrap">
                     {testResult.ok ? (
                       <>
                         <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <span className="text-emerald-200">
-                          连接测试成功 · {testResult.latency_ms}ms · 发现 {testResult.tool_count} 个工具
+                        <span className="text-emerald-200 tabular-nums">
+                          握手成功 · {testResult.latency_ms}ms · {testResult.tool_count} 个工具
+                          {(testResult.prompt_count || 0) > 0
+                            ? ` · ${testResult.prompt_count} 个提示模板`
+                            : ""}
+                          {(testResult.remote_skill_count || 0) > 0
+                            ? ` · ${testResult.remote_skill_count} 个附带技能`
+                            : ""}
+                          {(testResult.resource_count || 0) > 0
+                            ? ` · ${testResult.resource_count} 个资源`
+                            : ""}
                         </span>
                       </>
                     ) : (
                       <>
                         <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                        <span className="text-red-200">
+                        <span className="text-red-200 tabular-nums">
                           连接测试失败{testResult.latency_ms > 0 ? ` (${testResult.latency_ms}ms)` : ""}
                         </span>
                       </>
@@ -1017,11 +2157,33 @@ export default function BackendsPage() {
                   )}
                 </div>
                 {testResult.ok ? (
-                  <div className="space-y-1.5 text-xs text-emerald-100/85">
+                  <div className="space-y-2 text-xs text-emerald-100/85">
                     {testResult.server_info && (
                       <p className="text-[11px] text-emerald-200/80">
-                        服务端信息：{testResult.server_info}（协商协议 {testResult.negotiated_protocol || testResult.protocol_version}）
+                        服务端信息：<span className="font-mono">{testResult.server_info}</span>（协商协议{" "}
+                        <span className="font-mono">
+                          {testResult.negotiated_protocol || testResult.protocol_version}
+                        </span>
+                        ）
                       </p>
+                    )}
+                    {testResult.server_instructions && (
+                      <div className="p-2 rounded-lg bg-black/25 border border-emerald-500/20 text-[11px] text-emerald-100/90 whitespace-pre-wrap break-words">
+                        附带原生指令：{testResult.server_instructions}
+                      </div>
+                    )}
+                    {testResult.sample_prompts && testResult.sample_prompts.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-purple-200">附带 Prompt：</span>
+                        {testResult.sample_prompts.map((pName) => (
+                          <span
+                            key={pName}
+                            className="px-2 py-0.5 rounded bg-purple-500/25 text-purple-100 font-mono text-[11px]"
+                          >
+                            {pName}
+                          </span>
+                        ))}
+                      </div>
                     )}
                     {testResult.sample_tools.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -1034,7 +2196,7 @@ export default function BackendsPage() {
                           </span>
                         ))}
                         {testResult.tool_count > testResult.sample_tools.length && (
-                          <span className="px-2 py-0.5 text-[11px] text-emerald-200/70">
+                          <span className="px-2 py-0.5 text-[11px] text-emerald-200/70 tabular-nums">
                             +{testResult.tool_count - testResult.sample_tools.length} 更多
                           </span>
                         )}
@@ -1050,7 +2212,7 @@ export default function BackendsPage() {
             )}
 
             <p className="text-xs font-medium text-[var(--text-secondary)]">
-              实时工具命名空间与路由映射预览
+              实时工具与附带技能提示命名空间映射预览
             </p>
             <CodeViewer
               language="json"
@@ -1062,6 +2224,7 @@ export default function BackendsPage() {
                   backend_id: form.backend_id || "example",
                   transport: form.transport_type,
                   protocol_negotiation: form.protocol_version,
+                  passthrough_instructions: form.passthrough_instructions !== false,
                   endpoint:
                     form.transport_type === "http" || form.transport_type === "sse"
                       ? form.endpoint_url || "http://127.0.0.1:3001/mcp"
@@ -1069,10 +2232,13 @@ export default function BackendsPage() {
                   ...(form.transport_type === "http" || form.transport_type === "sse"
                     ? { request_headers: previewHeaders }
                     : {}),
-                  namespace_rule: `${form.backend_id || "example"}_{original_tool_name}`,
-                  example_mapping: {
-                    downstream_tool: "search_repositories",
-                    gateway_exposed_tool: `${form.backend_id || "example"}_search_repositories`,
+                  namespace_rule: {
+                    tools: `${form.backend_id || "example"}_{original_tool_name}`,
+                    prompts: `${form.backend_id || "example"}_{original_prompt_name}`,
+                    native_instructions:
+                      form.passthrough_instructions !== false
+                        ? "自动重写裸工具引用并汇总进网关 initialize.instructions"
+                        : "已关闭透传",
                   },
                   fault_isolation: {
                     timeout_ms: form.timeout_ms,
@@ -1125,8 +2291,9 @@ export default function BackendsPage() {
       <GlassModal
         isOpen={Boolean(migrateTarget)}
         onClose={() => setMigrateTarget(null)}
+        closeOnBackdrop={false}
         title={`变更后端 ID · ${migrateTarget?.backend_id || ""}`}
-        subtitle="直接重命名工具命名空间前缀并向所有在线 MCP 会话广播 tools/list_changed"
+        subtitle="直接重命名工具与附带提示模板前缀，并向在线 MCP 会话广播变更通知"
         size="xl"
         footer={
           <div className="flex justify-end gap-2.5">
@@ -1141,7 +2308,9 @@ export default function BackendsPage() {
       >
         <div className="space-y-4">
           <div>
-            <label className="block text-xs text-theme mb-1.5">新 `backend_id`</label>
+            <label className="block text-xs text-theme mb-1.5">
+              新 <span className="font-mono">backend_id</span>
+            </label>
             <GlassInput
               value={newBackendId}
               onChange={(e) => refreshMigratePreview(e.target.value.toLowerCase())}

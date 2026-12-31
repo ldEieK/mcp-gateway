@@ -19,6 +19,10 @@ export interface McpBackend {
   custom_header_keys?: string[]
   protocol_version: string
   negotiated_protocol?: string
+  server_info?: string
+  server_instructions?: string
+  capabilities?: Record<string, unknown>
+  passthrough_instructions?: boolean
   timeout_ms: number
   max_retries: number
   concurrency_limit: number
@@ -28,6 +32,9 @@ export interface McpBackend {
   last_synced_at?: string | null
   last_error: string
   tool_count: number
+  prompt_count?: number
+  resource_count?: number
+  remote_skill_count?: number
   created_at: string
   updated_at: string
 }
@@ -37,6 +44,7 @@ export interface UpsertBackendInput {
   display_name: string
   description: string
   usage_hint?: string
+  passthrough_instructions?: boolean
   tags: string[]
   transport_type: "http" | "sse" | "stdio"
   endpoint_url: string
@@ -61,9 +69,93 @@ export interface TestBackendResult {
   protocol_version: string
   negotiated_protocol: string
   server_info: string
+  server_instructions?: string
   tool_count: number
   sample_tools: string[]
+  prompt_count?: number
+  sample_prompts?: string[]
+  resource_count?: number
+  remote_skill_count?: number
   error?: string | null
+}
+
+export interface PromptArgumentDef {
+  name: string
+  description: string
+  required: boolean
+}
+
+export interface AggregatedPrompt {
+  id: string
+  backend_id: string
+  backend_display_name: string
+  original_name: string
+  gateway_name: string
+  title: string
+  description: string
+  arguments: PromptArgumentDef[]
+  enabled: boolean
+  synced_at: string
+}
+
+export interface AggregatedResource {
+  id: string
+  backend_id: string
+  backend_display_name: string
+  kind: "resource" | "template" | string
+  uri: string
+  name: string
+  title: string
+  description: string
+  mime_type: string
+  meta: Record<string, unknown>
+  synced_at: string
+}
+
+export interface AggregatedRemoteSkill {
+  id: string
+  backend_id: string
+  backend_display_name: string
+  uri: string
+  name: string
+  description: string
+  version: string
+  frontmatter: Record<string, unknown>
+  resources: Record<string, unknown>[]
+  meta: Record<string, unknown>
+  synced_at: string
+}
+
+export interface BackendDetailData {
+  backend: McpBackend
+  rewritten_server_instructions: string
+  effective_passthrough_block: string
+  tools: AggregatedTool[]
+  prompts: AggregatedPrompt[]
+  resources: AggregatedResource[]
+  remote_skills: AggregatedRemoteSkill[]
+}
+
+export interface PromptPreviewResponse {
+  backend_id: string
+  original_name: string
+  gateway_name: string
+  raw_result: {
+    description?: string
+    messages?: {
+      role?: string
+      content?: { type?: string; text?: string; [k: string]: unknown }
+    }[]
+    [k: string]: unknown
+  }
+  rewritten_result: {
+    description?: string
+    messages?: {
+      role?: string
+      content?: { type?: string; text?: string; [k: string]: unknown }
+    }[]
+    [k: string]: unknown
+  }
 }
 
 export interface BackendImpactPreview {
@@ -471,6 +563,46 @@ export const adminApi = {
 
   // MCP Backends
   listBackends: () => request<McpBackend[]>("/api/admin/backends"),
+  getBackendDetail: (backendId: string) =>
+    request<BackendDetailData>(
+      `/api/admin/backends/${encodeURIComponent(backendId)}/detail`
+    ),
+  toggleBackendPassthrough: (backendId: string, passthroughInstructions: boolean) =>
+    request<{ backend_id: string; passthrough_instructions: boolean }>(
+      `/api/admin/backends/${encodeURIComponent(backendId)}/passthrough`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ passthrough_instructions: passthroughInstructions }),
+      }
+    ),
+  toggleBackendPrompt: (backendId: string, promptId: string, enabled: boolean) =>
+    request<{ id: string; backend_id: string; enabled: boolean }>(
+      `/api/admin/backends/${encodeURIComponent(backendId)}/prompts/${encodeURIComponent(promptId)}/toggle`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+  previewBackendPrompt: (
+    backendId: string,
+    name: string,
+    args: Record<string, string>
+  ) =>
+    request<PromptPreviewResponse>(
+      `/api/admin/backends/${encodeURIComponent(backendId)}/prompts/get`,
+      {
+        method: "POST",
+        body: JSON.stringify({ name, arguments: args }),
+      }
+    ),
+  previewBackendResource: (backendId: string, uri: string) =>
+    request<Record<string, unknown>>(
+      `/api/admin/backends/${encodeURIComponent(backendId)}/resources/read`,
+      {
+        method: "POST",
+        body: JSON.stringify({ uri }),
+      }
+    ),
   createBackend: (body: UpsertBackendInput) =>
     request<McpBackend>("/api/admin/backends", {
       method: "POST",

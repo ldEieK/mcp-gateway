@@ -32,8 +32,9 @@ use crate::{
             build_backup_bundle, preview_backup_bundle, restore_backup_bundle, BackupExportRequest,
         },
         mcp_gateway::{
-            delete_backend, list_aggregated_tools, list_backends, list_recent_tool_calls,
-            migrate_backend_id, preview_backend_impact, route_and_call_tool,
+            delete_backend, get_backend_detail, list_aggregated_tools, list_backends,
+            list_recent_tool_calls, migrate_backend_id, preview_backend_impact,
+            preview_backend_prompt_admin, preview_backend_resource_admin, route_and_call_tool,
             spawn_backend_sync_task, test_backend_connection, upsert_backend, UpsertBackendInput,
         },
         python_env::{
@@ -65,6 +66,26 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/admin/backends/:backend_id",
             put(api_update_backend).delete(api_delete_backend),
+        )
+        .route(
+            "/api/admin/backends/:backend_id/detail",
+            get(api_get_backend_detail),
+        )
+        .route(
+            "/api/admin/backends/:backend_id/passthrough",
+            patch(api_toggle_backend_passthrough),
+        )
+        .route(
+            "/api/admin/backends/:backend_id/prompts/:prompt_id/toggle",
+            patch(api_toggle_backend_prompt),
+        )
+        .route(
+            "/api/admin/backends/:backend_id/prompts/get",
+            post(api_preview_backend_prompt),
+        )
+        .route(
+            "/api/admin/backends/:backend_id/resources/read",
+            post(api_preview_backend_resource),
         )
         .route(
             "/api/admin/backends/:backend_id/toggle",
@@ -311,6 +332,107 @@ struct ToggleBody {
     enabled: bool,
 }
 
+#[derive(Deserialize)]
+struct TogglePassthroughBody {
+    passthrough_instructions: bool,
+}
+
+#[derive(Deserialize)]
+struct PreviewBackendPromptBody {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Deserialize)]
+struct PreviewBackendResourceBody {
+    uri: String,
+}
+
+async fn api_get_backend_detail(
+    State(state): State<AppState>,
+    Path(backend_id): Path<String>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let detail = get_backend_detail(&state, &backend_id).await?;
+    Ok(ApiResponse::ok(json!(detail)))
+}
+
+async fn api_toggle_backend_passthrough(
+    State(state): State<AppState>,
+    Path(backend_id): Path<String>,
+    Json(body): Json<TogglePassthroughBody>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let res = sqlx::query(
+        "UPDATE mcp_backends SET passthrough_instructions = ?, updated_at = ? WHERE backend_id = ?",
+    )
+    .bind(i64::from(body.passthrough_instructions))
+    .bind(Utc::now().to_rfc3339())
+    .bind(&backend_id)
+    .execute(&state.storage.pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("后端 `{backend_id}` 不存在")));
+    }
+    state.broadcast_mcp_notification("notifications/prompts/list_changed");
+    state.broadcast_mcp_notification("notifications/resources/list_changed");
+    record_audit(
+        &state.storage,
+        "admin",
+        "backend.passthrough_toggle",
+        "mcp_backend",
+        &backend_id,
+        &json!({ "passthrough_instructions": body.passthrough_instructions }),
+    )
+    .await;
+    Ok(ApiResponse::ok(json!({
+        "backend_id": backend_id,
+        "passthrough_instructions": body.passthrough_instructions,
+    })))
+}
+
+async fn api_toggle_backend_prompt(
+    State(state): State<AppState>,
+    Path((backend_id, prompt_id)): Path<(String, String)>,
+    Json(body): Json<ToggleBody>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let res = sqlx::query(
+        "UPDATE mcp_backend_prompts SET enabled = ? WHERE id = ? AND backend_id = ?",
+    )
+    .bind(i64::from(body.enabled))
+    .bind(&prompt_id)
+    .bind(&backend_id)
+    .execute(&state.storage.pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("提示模板 `{prompt_id}` 不存在")));
+    }
+    state.broadcast_mcp_notification("notifications/prompts/list_changed");
+    Ok(ApiResponse::ok(json!({
+        "id": prompt_id,
+        "backend_id": backend_id,
+        "enabled": body.enabled,
+    })))
+}
+
+async fn api_preview_backend_prompt(
+    State(state): State<AppState>,
+    Path(backend_id): Path<String>,
+    Json(body): Json<PreviewBackendPromptBody>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let rendered =
+        preview_backend_prompt_admin(&state, &backend_id, &body.name, &body.arguments).await?;
+    Ok(ApiResponse::ok(rendered))
+}
+
+async fn api_preview_backend_resource(
+    State(state): State<AppState>,
+    Path(backend_id): Path<String>,
+    Json(body): Json<PreviewBackendResourceBody>,
+) -> AppResult<Json<ApiResponse<Value>>> {
+    let res = preview_backend_resource_admin(&state, &backend_id, &body.uri).await?;
+    Ok(ApiResponse::ok(res))
+}
+
 async fn api_toggle_backend(
     State(state): State<AppState>,
     Path(backend_id): Path<String>,
@@ -322,6 +444,9 @@ async fn api_toggle_backend(
         .bind(&backend_id)
         .execute(&state.storage.pool)
         .await?;
+    state.broadcast_mcp_notification("notifications/tools/list_changed");
+    state.broadcast_mcp_notification("notifications/prompts/list_changed");
+    state.broadcast_mcp_notification("notifications/resources/list_changed");
     record_audit(
         &state.storage,
         "admin",

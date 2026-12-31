@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS mcp_backends (
     custom_headers_encrypted TEXT NOT NULL DEFAULT '',
     protocol_version TEXT NOT NULL DEFAULT 'auto',
     negotiated_protocol TEXT NOT NULL DEFAULT '',
+    server_info TEXT NOT NULL DEFAULT '',
+    server_instructions TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    passthrough_instructions INTEGER NOT NULL DEFAULT 1,
     timeout_ms INTEGER NOT NULL DEFAULT 30000,
     max_retries INTEGER NOT NULL DEFAULT 1,
     concurrency_limit INTEGER NOT NULL DEFAULT 16,
@@ -59,6 +63,53 @@ CREATE TABLE IF NOT EXISTS mcp_tools (
 );
 
 CREATE INDEX IF NOT EXISTS idx_mcp_tools_backend ON mcp_tools(backend_id);
+
+CREATE TABLE IF NOT EXISTS mcp_backend_prompts (
+    id TEXT PRIMARY KEY,
+    backend_id TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    gateway_name TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    arguments_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    synced_at TEXT NOT NULL,
+    FOREIGN KEY (backend_id) REFERENCES mcp_backends(backend_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_backend_prompts_backend ON mcp_backend_prompts(backend_id);
+
+CREATE TABLE IF NOT EXISTS mcp_backend_resources (
+    id TEXT PRIMARY KEY,
+    backend_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'resource',
+    uri TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    synced_at TEXT NOT NULL,
+    FOREIGN KEY (backend_id) REFERENCES mcp_backends(backend_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_backend_resources_backend ON mcp_backend_resources(backend_id);
+
+CREATE TABLE IF NOT EXISTS mcp_backend_skills (
+    id TEXT PRIMARY KEY,
+    backend_id TEXT NOT NULL,
+    uri TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '',
+    frontmatter_json TEXT NOT NULL DEFAULT '{}',
+    resources_json TEXT NOT NULL DEFAULT '[]',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    synced_at TEXT NOT NULL,
+    FOREIGN KEY (backend_id) REFERENCES mcp_backends(backend_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_backend_skills_backend ON mcp_backend_skills(backend_id);
 
 CREATE TABLE IF NOT EXISTS tool_call_logs (
     id TEXT PRIMARY KEY,
@@ -209,6 +260,26 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
             .execute(pool)
             .await?;
     }
+    if !backend_cols.iter().any(|(_, name)| name == "server_info") {
+        sqlx::query("ALTER TABLE mcp_backends ADD COLUMN server_info TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+    if !backend_cols.iter().any(|(_, name)| name == "server_instructions") {
+        sqlx::query("ALTER TABLE mcp_backends ADD COLUMN server_instructions TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+    if !backend_cols.iter().any(|(_, name)| name == "capabilities_json") {
+        sqlx::query("ALTER TABLE mcp_backends ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '{}'")
+            .execute(pool)
+            .await?;
+    }
+    if !backend_cols.iter().any(|(_, name)| name == "passthrough_instructions") {
+        sqlx::query("ALTER TABLE mcp_backends ADD COLUMN passthrough_instructions INTEGER NOT NULL DEFAULT 1")
+            .execute(pool)
+            .await?;
+    }
 
     let tool_cols: Vec<(i64, String)> =
         sqlx::query_as("SELECT cid, name FROM pragma_table_info('mcp_tools')")
@@ -243,6 +314,13 @@ pub async fn run_auto_migrations(pool: &SqlitePool) -> Result<()> {
 
     sqlx::query(
         "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (6, 'add_prompt_instructions_and_tool_hints', ?)",
+    )
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (7, 'add_backend_native_instructions_prompts_resources_skills', ?)",
     )
     .bind(&now)
     .execute(pool)

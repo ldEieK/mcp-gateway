@@ -234,11 +234,11 @@ export default function DashboardPage() {
             <div className="space-y-1 min-w-0">
               <div className="flex items-center gap-2 flex-wrap min-h-[24px]">
                 <h2 className="text-base font-semibold text-white">多协议自适应握手入口</h2>
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-mono">
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 tabular-nums">
                   已启用 {enabledProtocols.length} 套 MCP 协议握手
                 </span>
                 {gw && (
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 font-mono">
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 tabular-nums">
                     活跃会话 {gw.active_mcp_sessions}
                   </span>
                 )}
@@ -448,9 +448,10 @@ export default function DashboardPage() {
 
                   <div className="space-y-1.5 pt-2.5 border-t border-white/[0.08] overflow-y-auto">
                     {backends.slice(0, 3).map((b) => (
-                      <div
+                      <Link
                         key={b.backend_id}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.025] border border-white/[0.05] text-xs"
+                        href="/backends"
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.025] hover:bg-white/[0.05] border border-white/[0.05] transition-colors text-xs"
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <span
@@ -471,8 +472,11 @@ export default function DashboardPage() {
                         </div>
                         <span className="text-[var(--text-tertiary)] tabular-nums shrink-0">
                           {b.tool_count} 工具
+                          {(b.prompt_count || 0) + (b.remote_skill_count || 0) > 0
+                            ? ` · ${(b.prompt_count || 0) + (b.remote_skill_count || 0)} 提示`
+                            : ""}
                         </span>
-                      </div>
+                      </Link>
                     ))}
                   </div>
                 </div>
@@ -512,37 +516,37 @@ export default function DashboardPage() {
                   暂无 MCP 工具调用记录，可通过 `/mcp` 客户端或「工具总览」发起调用测试
                 </div>
               ) : (
-                <div className="h-full overflow-auto">
+                <div className="h-full overflow-y-auto overflow-x-hidden pr-1.5">
                   <table className="w-full table-fixed text-xs">
-                    <thead>
+                    <thead className="sticky top-0 z-10 bg-[#13151e]/95 backdrop-blur-sm">
                       <tr className="text-[var(--text-tertiary)] border-b border-white/[0.08]">
-                        <th className="text-left py-2.5 pr-3 w-[32%]">网关工具名</th>
-                        <th className="text-left py-2.5 px-3 w-[16%]">目标后端</th>
-                        <th className="text-left py-2.5 px-3 w-[16%]">客户端</th>
-                        <th className="text-right py-2.5 px-3 w-[20%]">状态 / 延迟</th>
-                        <th className="text-right py-2.5 pl-3 w-[16%]">时间</th>
+                        <th className="text-left py-2.5 pl-2.5 pr-3 w-[33%]">网关工具名</th>
+                        <th className="text-left py-2.5 px-2.5 w-[15%]">目标后端</th>
+                        <th className="text-left py-2.5 px-2.5 w-[17%]">客户端</th>
+                        <th className="text-left py-2.5 px-2.5 w-[19%]">状态 / 延迟</th>
+                        <th className="text-right py-2.5 pl-2 pr-3.5 w-[16%]">时间</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {recentCalls.slice(0, 7).map((c) => (
+                      {recentCalls.map((c) => (
                         <tr
                           key={c.id}
                           onClick={() => openCallDetail(c)}
                           className="border-b border-white/[0.05] hover:bg-white/[0.04] cursor-pointer transition-colors"
                         >
-                          <td className="py-2.5 pr-3 font-mono text-sky-300 truncate">
+                          <td className="py-2.5 pl-2.5 pr-3 font-mono text-sky-300 truncate">
                             {c.gateway_tool_name}
                           </td>
-                          <td className="py-2.5 px-3 font-mono text-white/80 truncate">
+                          <td className="py-2.5 px-2.5 font-mono text-white/80 truncate">
                             {c.backend_id}
                           </td>
-                          <td className="py-2.5 px-3 text-[var(--text-tertiary)] truncate">
+                          <td className="py-2.5 px-2.5 text-[var(--text-tertiary)] truncate">
                             {c.client_name}
                           </td>
-                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center justify-end gap-2">
+                          <td className="py-2.5 px-2.5 text-left whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
                               <span
-                                className={`inline-flex items-center justify-center min-w-[44px] px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                                className={`inline-flex items-center justify-center min-w-[36px] px-1.5 py-0.5 rounded text-[11px] font-medium leading-none ${
                                   c.status === "ok"
                                     ? "bg-emerald-500/20 text-emerald-300"
                                     : "bg-red-500/20 text-red-300"
@@ -550,12 +554,12 @@ export default function DashboardPage() {
                               >
                                 {c.status}
                               </span>
-                              <span className="inline-block w-[68px] text-right text-[var(--text-muted)] font-mono tabular-nums">
+                              <span className="text-[var(--text-muted)] font-mono tabular-nums">
                                 {c.latency_ms}ms
                               </span>
                             </div>
                           </td>
-                          <td className="py-2.5 pl-3 text-right text-[var(--text-muted)] font-mono tabular-nums truncate">
+                          <td className="py-2.5 pl-2 pr-3.5 text-right text-[var(--text-muted)] font-mono tabular-nums whitespace-nowrap">
                             {formatShanghaiTime(c.created_at)}
                           </td>
                         </tr>

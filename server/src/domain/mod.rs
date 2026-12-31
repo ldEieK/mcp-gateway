@@ -3,6 +3,10 @@ use serde_json::Value;
 
 use crate::protocol::McpProtocol;
 
+fn default_passthrough_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpBackend {
     pub backend_id: String,
@@ -25,6 +29,14 @@ pub struct McpBackend {
     /// Actual protocol revision negotiated during downstream handshake
     #[serde(default)]
     pub negotiated_protocol: String,
+    #[serde(default)]
+    pub server_info: String,
+    #[serde(default)]
+    pub server_instructions: String,
+    #[serde(default)]
+    pub capabilities: Value,
+    #[serde(default = "default_passthrough_true")]
+    pub passthrough_instructions: bool,
     pub timeout_ms: i64,
     pub max_retries: i64,
     pub concurrency_limit: i64,
@@ -35,8 +47,79 @@ pub struct McpBackend {
     pub last_synced_at: Option<String>,
     pub last_error: String,
     pub tool_count: i64,
+    #[serde(default)]
+    pub prompt_count: i64,
+    #[serde(default)]
+    pub resource_count: i64,
+    #[serde(default)]
+    pub remote_skill_count: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptArgumentDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregatedPrompt {
+    pub id: String,
+    pub backend_id: String,
+    pub backend_display_name: String,
+    pub original_name: String,
+    pub gateway_name: String,
+    pub title: String,
+    pub description: String,
+    pub arguments: Vec<PromptArgumentDef>,
+    pub enabled: bool,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregatedResource {
+    pub id: String,
+    pub backend_id: String,
+    pub backend_display_name: String,
+    /// "resource" | "template"
+    pub kind: String,
+    pub uri: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub mime_type: String,
+    pub meta: Value,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregatedRemoteSkill {
+    pub id: String,
+    pub backend_id: String,
+    pub backend_display_name: String,
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub frontmatter: Value,
+    pub resources: Vec<Value>,
+    pub meta: Value,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendDetailView {
+    pub backend: McpBackend,
+    pub rewritten_server_instructions: String,
+    pub effective_passthrough_block: String,
+    pub tools: Vec<AggregatedTool>,
+    pub prompts: Vec<AggregatedPrompt>,
+    pub resources: Vec<AggregatedResource>,
+    pub remote_skills: Vec<AggregatedRemoteSkill>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

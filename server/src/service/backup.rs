@@ -54,6 +54,8 @@ struct PortableBackendDef {
     description: String,
     #[serde(default)]
     usage_hint: String,
+    #[serde(default = "default_passthrough_true")]
+    passthrough_instructions: bool,
     tags: Vec<String>,
     transport_type: String,
     endpoint_url: String,
@@ -67,6 +69,10 @@ struct PortableBackendDef {
     /// Never exports plaintext credentials! Marks whether secret rebinding is required after restore.
     requires_auth_secret_rebind: bool,
     requires_env_secret_rebind: bool,
+}
+
+fn default_passthrough_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +157,7 @@ pub async fn build_backup_bundle(
                 display_name: b.display_name.clone(),
                 description: b.description.clone(),
                 usage_hint: b.usage_hint.clone(),
+                passthrough_instructions: b.passthrough_instructions,
                 tags: b.tags.clone(),
                 transport_type: b.transport_type.clone(),
                 endpoint_url: b.endpoint_url.clone(),
@@ -421,15 +428,16 @@ pub async fn restore_backup_bundle(
             }
             sqlx::query(
                 "INSERT INTO mcp_backends (
-                    backend_id, display_name, description, usage_hint, tags_json, transport_type,
+                    backend_id, display_name, description, usage_hint, passthrough_instructions, tags_json, transport_type,
                     endpoint_url, command, args_json, env_encrypted, auth_header_encrypted,
                     protocol_version, timeout_ms, max_retries, concurrency_limit,
                     enabled, health_status, last_error, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)
                  ON CONFLICT(backend_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     description = excluded.description,
                     usage_hint = excluded.usage_hint,
+                    passthrough_instructions = excluded.passthrough_instructions,
                     tags_json = excluded.tags_json,
                     transport_type = excluded.transport_type,
                     endpoint_url = excluded.endpoint_url,
@@ -446,6 +454,7 @@ pub async fn restore_backup_bundle(
             .bind(&b.display_name)
             .bind(&b.description)
             .bind(&b.usage_hint)
+            .bind(i64::from(b.passthrough_instructions))
             .bind(serde_json::to_string(&b.tags).unwrap_or_else(|_| "[]".to_string()))
             .bind(&b.transport_type)
             .bind(&b.endpoint_url)

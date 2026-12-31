@@ -23,7 +23,13 @@ use crate::{
     protocol::{McpClientSession, McpProtocol, McpTransportKind, SseOutboundFrame},
     service::{
         audit::{verify_api_token, VerifiedClientToken},
-        mcp_gateway::{list_aggregated_tools, list_backends, record_tool_call_log, route_and_call_tool},
+        mcp_gateway::{
+            build_backend_passthrough_markdown, list_aggregated_prompts,
+            list_aggregated_remote_skills, list_aggregated_resources, list_aggregated_tools,
+            list_backends, record_tool_call_log, rewrite_backend_text_tool_refs,
+            route_and_call_tool, route_and_get_downstream_prompt, route_and_get_downstream_skill,
+            route_and_read_downstream_resource,
+        },
         skills_center::{get_skill, list_skill_files, list_skills, read_skill_file_content},
     },
     state::AppState,
@@ -32,6 +38,16 @@ use crate::{
 
 const SKILL_URI_SCHEME: &str = "skill://";
 const DEFAULT_CACHE_TTL_MS: u64 = 60_000;
+
+fn crop_text_inline(s: &str, max_chars: usize) -> String {
+    let cleaned = s.trim().replace('\n', " ");
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let head: String = cleaned.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
 
 pub async fn build_effective_gateway_instructions(
     state: &AppState,
@@ -44,33 +60,57 @@ pub async fn build_effective_gateway_instructions(
         gw.gateway_instructions.trim()
     };
 
-    let mut out = base.to_string();
+    let mut out = base.replace("skill://", "skill-uri://");
     if !gw.auto_append_catalog_to_instructions {
         return out;
     }
 
     if let Ok(backends) = list_backends(state).await {
-        let hinted: Vec<_> = backends
-            .into_iter()
-            .filter(|b| b.enabled && !b.usage_hint.trim().is_empty())
-            .collect();
-        if !hinted.is_empty() {
-            out.push_str("\n\n### 已启用 MCP 后端工具路由提示\n");
-            for b in hinted {
-                out.push_str(&format!(
-                    "- `{}_*` ({}): {}\n",
-                    b.backend_id,
-                    b.display_name,
-                    b.usage_hint.trim()
-                ));
+        let all_tools = list_aggregated_tools(state, false)
+            .await
+            .unwrap_or_default();
+        let all_prompts = list_aggregated_prompts(state, false)
+            .await
+            .unwrap_or_default();
+        let all_remote_skills = list_aggregated_remote_skills(state, false)
+            .await
+            .unwrap_or_default();
+
+        let mut backend_blocks = Vec::new();
+        for b in backends.into_iter().filter(|b| b.enabled) {
+            let orig_tools: std::collections::HashSet<String> = all_tools
+                .iter()
+                .filter(|t| t.backend_id == b.backend_id)
+                .map(|t| t.original_name.clone())
+                .collect();
+            let rewritten =
+                rewrite_backend_text_tool_refs(&b.backend_id, &b.server_instructions, &orig_tools);
+            let b_prompts: Vec<_> = all_prompts
+                .iter()
+                .filter(|p| p.backend_id == b.backend_id)
+                .cloned()
+                .collect();
+            let b_skills: Vec<_> = all_remote_skills
+                .iter()
+                .filter(|s| s.backend_id == b.backend_id)
+                .cloned()
+                .collect();
+            let block = build_backend_passthrough_markdown(&b, &rewritten, &b_prompts, &b_skills);
+            if !block.is_empty() {
+                backend_blocks.push(block);
             }
+        }
+
+        if !backend_blocks.is_empty() {
+            out.push_str("\n\n### 已启用 MCP 后端原生指令、附带技能提示与路由规范\n");
+            out.push_str(&backend_blocks.join("\n"));
         }
     }
 
     if let Ok(skills) = load_permitted_skills(state, skill_token).await {
         if !skills.is_empty() {
             out.push_str(
-                "\n### 网关技能中心已维护技能（可通过 `skills_read` 工具按 `skill_id` 读取 `SKILL.md` 及附属参考文件）\n",
+                "\n\n### 网关技能中心已维护技能（通过 `skills_read` 工具按 `skill_id` 读取完整 `SKILL.md` 及附属文件）\n",
             );
             for sk in skills {
                 let sk_dir = state
@@ -80,11 +120,11 @@ pub async fn build_effective_gateway_instructions(
                     .to_string_lossy()
                     .to_string();
                 out.push_str(&format!(
-                    "- `{}` (v{}, 目录 `{}`): {}\n",
+                    "- `{}` (v{}, `{}`): {}\n",
                     sk.skill_id,
                     sk.version,
                     sk_dir,
-                    sk.description.trim()
+                    crop_text_inline(&sk.description, 110)
                 ));
             }
         }
@@ -1217,12 +1257,15 @@ fn build_builtin_skill_tools(include_meta: bool) -> Vec<Value> {
     let mut list_tool = Map::new();
     list_tool.insert("name".to_string(), json!("skills_list"));
     if include_meta {
-        list_tool.insert("title".to_string(), json!("Agent Skills Center · 列出已维护技能"));
+        list_tool.insert(
+            "title".to_string(),
+            json!("Agent Skills Center · 列出网关技能与后端附带指令"),
+        );
     }
     list_tool.insert(
         "description".to_string(),
         json!(
-            "[skills] 列出网关 Agent Skills 技能中心维护的所有可用技能（如 `ssh-skill` 远程服务器连接与持久化别名管理、`har-analysis` 抓包逆向分析、`cloudharness` 隔离代码工作区），返回 `skill_id`、描述、宿主机技能目录路径与共享 Python 解释器路径。"
+            "[skills] 列出网关 Agent Skills 技能中心维护的所有可用技能（如 `ssh-skill`、`har-analysis`、`cloudharness`）以及各下游 MCP 后端附带的原生指令、Prompt 模板与远端技能概览。"
         ),
     );
     list_tool.insert(
@@ -1237,12 +1280,15 @@ fn build_builtin_skill_tools(include_meta: bool) -> Vec<Value> {
     let mut read_tool = Map::new();
     read_tool.insert("name".to_string(), json!("skills_read"));
     if include_meta {
-        read_tool.insert("title".to_string(), json!("Agent Skills Center · 读取技能规范与文件"));
+        read_tool.insert(
+            "title".to_string(),
+            json!("Agent Skills Center · 读取技能规范或后端原生详情"),
+        );
     }
     read_tool.insert(
         "description".to_string(),
         json!(
-            "[skills] 读取网关技能中心指定技能的 `SKILL.md` 完整操作提示词或附属参考文档/脚本（例如连接远程服务器前先读取 `skill_id=\"ssh-skill\"`，确保首次连接后命名并保存服务器信息以便后续默认复用；分析 HAR 抓包前可读取 `skill_id=\"har-analysis\"`）。"
+            "[skills] 读取网关技能中心指定技能的 `SKILL.md` 完整操作提示词或附属参考文档/脚本（例如连接远程服务器前先读取 `skill_id=\"ssh-skill\"`；分析 HAR 抓包前可读取 `skill_id=\"har-analysis\"`；传入 `skill_id=\"backend:<backend_id>\"` 可读取指定下游 MCP 后端完整原生指令与附带提示清单）。"
         ),
     );
     read_tool.insert(
@@ -1252,11 +1298,11 @@ fn build_builtin_skill_tools(include_meta: bool) -> Vec<Value> {
             "properties": {
                 "skill_id": {
                     "type": "string",
-                    "description": "技能唯一标识（例如 \"ssh-skill\"、\"har-analysis\"、\"cloudharness\"）"
+                    "description": "技能唯一标识（如 \"ssh-skill\"、\"har-analysis\"、\"cloudharness\"，或 \"backend:cloud-harness\" 读取后端附带原生指令）"
                 },
                 "path": {
                     "type": "string",
-                    "description": "技能目录内的相对文件路径，留空默认读取 \"SKILL.md\"（也可读取如 \"references/commands.md\"）"
+                    "description": "技能目录内的相对文件路径，留空默认读取 \"SKILL.md\""
                 }
             },
             "required": ["skill_id"],
@@ -1264,7 +1310,69 @@ fn build_builtin_skill_tools(include_meta: bool) -> Vec<Value> {
         }),
     );
 
-    vec![Value::Object(list_tool), Value::Object(read_tool)]
+    let mut prompts_list_tool = Map::new();
+    prompts_list_tool.insert("name".to_string(), json!("prompts_list"));
+    if include_meta {
+        prompts_list_tool.insert(
+            "title".to_string(),
+            json!("MCP Prompts · 列出全部附带提示模板"),
+        );
+    }
+    prompts_list_tool.insert(
+        "description".to_string(),
+        json!(
+            "[prompts] 列出所有已透传的下游 MCP 后端附带 Prompt 技能模板（如 `cloud-harness_fix-issue`、`cloud-harness_review-pr`、`cloud-harness_ship-feature` 等）与网关技能模板及其参数定义。"
+        ),
+    );
+    prompts_list_tool.insert(
+        "inputSchema".to_string(),
+        json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+    );
+
+    let mut prompts_get_tool = Map::new();
+    prompts_get_tool.insert("name".to_string(), json!("prompts_get"));
+    if include_meta {
+        prompts_get_tool.insert(
+            "title".to_string(),
+            json!("MCP Prompts · 渲染获取指定附带提示词"),
+        );
+    }
+    prompts_get_tool.insert(
+        "description".to_string(),
+        json!(
+            "[prompts] 按名称与参数实时获取并渲染下游 MCP 后端或网关附带的 Prompt 工作流提示词全文（例如 `name=\"cloud-harness_fix-issue\"` 并传入 `arguments`）。"
+        ),
+    );
+    prompts_get_tool.insert(
+        "inputSchema".to_string(),
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "提示模板名称（如 \"cloud-harness_fix-issue\"、\"cloud-harness_review-pr\" 或技能名）"
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "传递给该提示模板的参数键值对（参考 prompts_list 返回的 arguments 定义）",
+                    "additionalProperties": true
+                }
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }),
+    );
+
+    vec![
+        Value::Object(list_tool),
+        Value::Object(read_tool),
+        Value::Object(prompts_list_tool),
+        Value::Object(prompts_get_tool),
+    ]
 }
 
 async fn execute_builtin_skill_tool(
@@ -1307,10 +1415,72 @@ async fn execute_builtin_skill_tool(
                     "file_count": sk.file_count
                 }));
             }
+
+            let backends = list_backends(state).await.unwrap_or_default();
+            let all_tools = list_aggregated_tools(state, false).await.unwrap_or_default();
+            let all_prompts = list_aggregated_prompts(state, true).await.unwrap_or_default();
+            let all_remote_skills =
+                list_aggregated_remote_skills(state, true).await.unwrap_or_default();
+
+            let mut backend_attached = Vec::new();
+            for b in backends.into_iter().filter(|b| b.enabled && b.passthrough_instructions) {
+                let orig_tools: std::collections::HashSet<String> = all_tools
+                    .iter()
+                    .filter(|t| t.backend_id == b.backend_id)
+                    .map(|t| t.original_name.clone())
+                    .collect();
+                let rewritten = rewrite_backend_text_tool_refs(
+                    &b.backend_id,
+                    &b.server_instructions,
+                    &orig_tools,
+                );
+                let b_prompts: Vec<Value> = all_prompts
+                    .iter()
+                    .filter(|p| p.backend_id == b.backend_id)
+                    .map(|p| {
+                        json!({
+                            "name": p.gateway_name,
+                            "title": p.title,
+                            "description": p.description,
+                            "arguments": p.arguments,
+                        })
+                    })
+                    .collect();
+                let b_rskills: Vec<Value> = all_remote_skills
+                    .iter()
+                    .filter(|s| s.backend_id == b.backend_id)
+                    .map(|s| {
+                        json!({
+                            "name": s.name,
+                            "version": s.version,
+                            "description": s.description,
+                            "uri": s.uri.replace("skill://", "skill-uri://"),
+                        })
+                    })
+                    .collect();
+                if !rewritten.is_empty()
+                    || !b.usage_hint.trim().is_empty()
+                    || !b_prompts.is_empty()
+                    || !b_rskills.is_empty()
+                {
+                    backend_attached.push(json!({
+                        "backend_id": b.backend_id,
+                        "display_name": b.display_name,
+                        "tool_prefix": format!("{}_*", b.backend_id),
+                        "tool_count": b.tool_count,
+                        "native_instructions": rewritten.replace("skill://", "skill-uri://"),
+                        "routing_hint": b.usage_hint,
+                        "attached_prompts": b_prompts,
+                        "attached_remote_skills": b_rskills,
+                    }));
+                }
+            }
+
             let payload = json!({
                 "count": items.len(),
                 "shared_python_executable": shared_py,
-                "skills": items
+                "skills": items,
+                "backends_with_instructions_and_prompts": backend_attached,
             });
             Ok(json!({
                 "content": [{
@@ -1321,12 +1491,58 @@ async fn execute_builtin_skill_tool(
             }))
         }
         "skills_read" => {
-            let skill_id = args
+            let raw_skill_id = args
                 .get("skill_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| (-32602, "`skills_read` 缺少必填参数 `skill_id`".to_string()))?;
+
+            if let Some(bid) = raw_skill_id.strip_prefix("backend:") {
+                let backends = list_backends(state)
+                    .await
+                    .map_err(|e| (-32603, format!("读取后端列表失败: {e}")))?;
+                let b = backends
+                    .into_iter()
+                    .find(|x| x.backend_id == bid.trim())
+                    .ok_or_else(|| (-32602, format!("未找到后端 `{bid}`")))?;
+                let all_tools = list_aggregated_tools(state, false).await.unwrap_or_default();
+                let orig_tools: std::collections::HashSet<String> = all_tools
+                    .iter()
+                    .filter(|t| t.backend_id == b.backend_id)
+                    .map(|t| t.original_name.clone())
+                    .collect();
+                let rewritten = rewrite_backend_text_tool_refs(
+                    &b.backend_id,
+                    &b.server_instructions,
+                    &orig_tools,
+                );
+                let prompts: Vec<_> = list_aggregated_prompts(state, false)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| p.backend_id == b.backend_id && p.enabled)
+                    .collect();
+                let summary = json!({
+                    "backend_id": b.backend_id,
+                    "display_name": b.display_name,
+                    "server_info": b.server_info,
+                    "negotiated_protocol": b.negotiated_protocol,
+                    "tool_count": b.tool_count,
+                    "native_instructions_rewritten": rewritten.replace("skill://", "skill-uri://"),
+                    "native_instructions_raw": b.server_instructions.replace("skill://", "skill-uri://"),
+                    "routing_hint": b.usage_hint,
+                    "attached_prompts": prompts,
+                });
+                return Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&summary).unwrap_or_default()
+                    }],
+                    "isError": false
+                }));
+            }
+
             let rel_path = args
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -1334,17 +1550,19 @@ async fn execute_builtin_skill_tool(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("SKILL.md");
 
-            let sk = get_skill(state, skill_id)
+            let sk = get_skill(state, raw_skill_id)
                 .await
                 .map_err(|e| (-32603, format!("查询技能失败: {e}")))?
-                .ok_or_else(|| (-32602, format!("未找到技能 `{skill_id}`")))?;
+                .ok_or_else(|| (-32602, format!("未找到技能 `{raw_skill_id}`")))?;
             if !is_skill_permitted(&sk, skill_token) {
-                return Err((-32602, format!("技能 `{skill_id}` 未启用或无访问权限")));
+                return Err((-32602, format!("技能 `{raw_skill_id}` 未启用或无访问权限")));
             }
 
-            let bytes = read_skill_file_content(state, skill_id, rel_path)
+            let bytes = read_skill_file_content(state, raw_skill_id, rel_path)
                 .await
-                .map_err(|e| (-32602, format!("读取技能文件 `{skill_id}/{rel_path}` 失败: {e}")))?;
+                .map_err(|e| {
+                    (-32602, format!("读取技能文件 `{raw_skill_id}/{rel_path}` 失败: {e}"))
+                })?;
             let content_text = String::from_utf8_lossy(&bytes).to_string();
             let sk_root = state
                 .config
@@ -1367,7 +1585,9 @@ async fn execute_builtin_skill_tool(
             );
             let mut full_out = format!("{header}{content_text}");
             if rel_path == "SKILL.md" && !supporting.is_empty() {
-                full_out.push_str("\n\n---\nAvailable supporting files via `skills_read(skill_id, path)`:\n");
+                full_out.push_str(
+                    "\n\n---\nAvailable supporting files via `skills_read(skill_id, path)`:\n",
+                );
                 for p in supporting.iter().take(40) {
                     full_out.push_str(&format!("- `{p}`\n"));
                 }
@@ -1380,7 +1600,66 @@ async fn execute_builtin_skill_tool(
                 "isError": false
             }))
         }
-        _ => Err((-32601, format!("未知内置技能工具 `{tool_name}`"))),
+        "prompts_list" => {
+            let prompts = handle_prompts_list(state, McpProtocol::V2025_11_25, skill_token).await?;
+            let sanitized_str = serde_json::to_string_pretty(&json!({
+                "count": prompts.len(),
+                "prompts": prompts
+            }))
+            .unwrap_or_default()
+            .replace("skill://", "skill-uri://");
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": sanitized_str
+                }],
+                "isError": false
+            }))
+        }
+        "prompts_get" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "`prompts_get` 缺少必填参数 `name`".to_string()))?;
+            let prompt_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let res = handle_prompts_get(state, name, &prompt_args, skill_token).await?;
+
+            let mut rendered_blocks = Vec::new();
+            if let Some(desc) = res.get("description").and_then(|v| v.as_str()) {
+                if !desc.trim().is_empty() {
+                    rendered_blocks.push(format!("# Prompt: {name}\n> {}\n", desc.trim()));
+                }
+            }
+            if let Some(msgs) = res.get("messages").and_then(|v| v.as_array()) {
+                for m in msgs {
+                    let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                    if let Some(txt) = m.pointer("/content/text").and_then(|v| v.as_str()) {
+                        rendered_blocks.push(format!(
+                            "### [{}]\n{}",
+                            role,
+                            txt.replace("skill://", "skill-uri://")
+                        ));
+                    } else {
+                        rendered_blocks.push(format!("### [{role}]\n{}", m));
+                    }
+                }
+            }
+            let text_out = if rendered_blocks.is_empty() {
+                serde_json::to_string_pretty(&res).unwrap_or_default()
+            } else {
+                rendered_blocks.join("\n\n")
+            };
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": text_out
+                }],
+                "isError": false
+            }))
+        }
+        _ => Err((-32601, format!("未知内置桥接工具 `{tool_name}`"))),
     };
 
     let latency = started.elapsed().as_millis() as i64;
@@ -1512,7 +1791,12 @@ async fn dispatch_rpc_for_protocol(
                 .unwrap_or_else(|| json!({}));
             let req_id = id.to_string();
 
-            if gw.expose_skills_as_tools && matches!(tool_name, "skills_list" | "skills_read") {
+            if gw.expose_skills_as_tools
+                && matches!(
+                    tool_name,
+                    "skills_list" | "skills_read" | "prompts_list" | "prompts_get"
+                )
+            {
                 return match execute_builtin_skill_tool(
                     state,
                     tool_name,
@@ -1632,17 +1916,12 @@ async fn dispatch_rpc_for_protocol(
             let Some(prompt_name) = msg.pointer("/params/name").and_then(|v| v.as_str()) else {
                 return Some(jsonrpc_error(id, -32602, "prompts/get 缺少 `params.name`"));
             };
-            let task_arg = msg
-                .pointer("/params/arguments/task")
-                .and_then(|v| v.as_str())
-                .or_else(|| {
-                    msg.pointer("/params/arguments/context")
-                        .and_then(|v| v.as_str())
-                })
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let args_val = msg
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
-            match handle_prompts_get(state, prompt_name, task_arg.as_deref(), skill_token).await {
+            match handle_prompts_get(state, prompt_name, &args_val, skill_token).await {
                 Ok(res) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1665,13 +1944,14 @@ async fn dispatch_rpc_for_protocol(
         },
 
         "resources/templates/list" => {
+            let include_meta = proto.supports_entity_title_and_meta();
             let mut tpl = Map::new();
             tpl.insert(
                 "uriTemplate".to_string(),
                 json!("skill://{skill_id}/{path}"),
             );
             tpl.insert("name".to_string(), json!("Agent Skill Resource"));
-            if proto.supports_entity_title_and_meta() {
+            if include_meta {
                 tpl.insert("title".to_string(), json!("Agent Skill 文件资源模板"));
             }
             tpl.insert(
@@ -1680,12 +1960,53 @@ async fn dispatch_rpc_for_protocol(
             );
             tpl.insert("mimeType".to_string(), json!("text/markdown"));
 
+            let mut items = vec![Value::Object(tpl)];
+            if let Ok(ds_res) = list_aggregated_resources(state, true).await {
+                for r in ds_res.into_iter().filter(|r| r.kind == "template") {
+                    let mut obj = Map::new();
+                    obj.insert("uriTemplate".to_string(), json!(r.uri));
+                    obj.insert(
+                        "name".to_string(),
+                        json!(if r.name.is_empty() {
+                            r.uri.clone()
+                        } else {
+                            format!("{}_{}", r.backend_id, r.name)
+                        }),
+                    );
+                    if include_meta && !r.title.is_empty() {
+                        obj.insert(
+                            "title".to_string(),
+                            json!(format!("{} · {}", r.backend_display_name, r.title)),
+                        );
+                    }
+                    if !r.description.is_empty() {
+                        obj.insert(
+                            "description".to_string(),
+                            json!(format!("[{}] {}", r.backend_id, r.description)),
+                        );
+                    }
+                    if !r.mime_type.is_empty() {
+                        obj.insert("mimeType".to_string(), json!(r.mime_type));
+                    }
+                    if include_meta {
+                        obj.insert(
+                            "_meta".to_string(),
+                            json!({
+                                "sourceBackendId": r.backend_id,
+                                "sourceBackendName": r.backend_display_name,
+                            }),
+                        );
+                    }
+                    items.push(Value::Object(obj));
+                }
+            }
+
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": proto.wrap_list_result(
                     "resourceTemplates",
-                    vec![Value::Object(tpl)],
+                    items,
                     "public",
                     DEFAULT_CACHE_TTL_MS
                 )
@@ -1850,6 +2171,21 @@ async fn handle_skills_list(
     for sk in &permitted {
         out.push(build_sep2640_skill_entry(state, sk).await?);
     }
+
+    if let Ok(remote_skills) = list_aggregated_remote_skills(state, true).await {
+        for rs in remote_skills {
+            let mut meta = rs.meta.as_object().cloned().unwrap_or_default();
+            meta.insert("sourceBackendId".to_string(), json!(rs.backend_id));
+            meta.insert("sourceBackendName".to_string(), json!(rs.backend_display_name));
+            out.push(json!({
+                "uri": rs.uri,
+                "frontmatter": rs.frontmatter,
+                "resources": rs.resources,
+                "_meta": Value::Object(meta),
+            }));
+        }
+    }
+
     Ok(out)
 }
 
@@ -1864,18 +2200,21 @@ async fn handle_skills_get(
         uri_or_id.trim().to_string()
     };
 
-    let Some(sk) = get_skill(state, &skill_id)
+    if let Some(sk) = get_skill(state, &skill_id)
         .await
         .map_err(|e| (-32603, format!("查询技能失败: {e}")))?
-    else {
-        return Err((-32602, format!("未找到技能 `{uri_or_id}`")));
-    };
-
-    if !is_skill_permitted(&sk, token) {
-        return Err((-32602, format!("技能 `{skill_id}` 不存在或无访问权限")));
+    {
+        if !is_skill_permitted(&sk, token) {
+            return Err((-32602, format!("技能 `{skill_id}` 不存在或无访问权限")));
+        }
+        return build_sep2640_skill_entry(state, &sk).await;
     }
 
-    build_sep2640_skill_entry(state, &sk).await
+    if let Some(remote_sk) = route_and_get_downstream_skill(state, uri_or_id).await? {
+        return Ok(remote_sk);
+    }
+
+    Err((-32602, format!("未找到技能 `{uri_or_id}`")))
 }
 
 async fn handle_prompts_list(
@@ -1885,7 +2224,7 @@ async fn handle_prompts_list(
 ) -> Result<Vec<Value>, (i32, String)> {
     let permitted = load_permitted_skills(state, token).await?;
     let include_meta = proto.supports_entity_title_and_meta();
-    Ok(permitted
+    let mut out: Vec<Value> = permitted
         .into_iter()
         .map(|sk| {
             let mut obj = Map::new();
@@ -1908,6 +2247,7 @@ async fn handle_prompts_list(
                 obj.insert(
                     "_meta".to_string(),
                     json!({
+                        "source": "gateway-skill",
                         "skillUri": format!("{SKILL_URI_SCHEME}{}/SKILL.md", sk.skill_id),
                         "version": sk.version
                     }),
@@ -1915,21 +2255,82 @@ async fn handle_prompts_list(
             }
             Value::Object(obj)
         })
-        .collect())
+        .collect();
+
+    if let Ok(ds_prompts) = list_aggregated_prompts(state, true).await {
+        for p in ds_prompts {
+            let mut obj = Map::new();
+            obj.insert("name".to_string(), json!(p.gateway_name));
+            if include_meta {
+                let label = if !p.title.trim().is_empty() {
+                    p.title.trim()
+                } else {
+                    p.original_name.as_str()
+                };
+                obj.insert(
+                    "title".to_string(),
+                    json!(format!("{} · {}", p.backend_display_name, label)),
+                );
+            }
+            obj.insert(
+                "description".to_string(),
+                json!(format!("[{}] {}", p.backend_id, p.description)),
+            );
+            let args_json: Vec<Value> = p
+                .arguments
+                .into_iter()
+                .map(|a| {
+                    json!({
+                        "name": a.name,
+                        "description": a.description,
+                        "required": a.required,
+                    })
+                })
+                .collect();
+            obj.insert("arguments".to_string(), Value::Array(args_json));
+            if include_meta {
+                obj.insert(
+                    "_meta".to_string(),
+                    json!({
+                        "source": "downstream-mcp-backend",
+                        "sourceBackendId": p.backend_id,
+                        "sourceBackendName": p.backend_display_name,
+                        "originalPromptName": p.original_name,
+                    }),
+                );
+            }
+            out.push(Value::Object(obj));
+        }
+    }
+
+    Ok(out)
 }
 
 async fn handle_prompts_get(
     state: &AppState,
     prompt_name: &str,
-    task_arg: Option<&str>,
+    args_val: &Value,
     token: Option<&VerifiedClientToken>,
 ) -> Result<Value, (i32, String)> {
+    // 1. Check downstream backend attached prompts first (`{backend_id}_{name}` or `{backend_id}/{name}`)
+    if let Some(ds_res) = route_and_get_downstream_prompt(state, prompt_name, args_val).await? {
+        return Ok(ds_res);
+    }
+
+    // 2. Fallback to Gateway Skills Center prompt
+    let task_arg = args_val
+        .get("task")
+        .and_then(|v| v.as_str())
+        .or_else(|| args_val.get("context").and_then(|v| v.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let permitted = load_permitted_skills(state, token).await?;
     let Some(sk) = permitted
         .into_iter()
         .find(|s| s.skill_id == prompt_name || s.name == prompt_name)
     else {
-        return Err((-32602, format!("未找到名为 `{prompt_name}` 的技能 Prompt")));
+        return Err((-32602, format!("未找到名为 `{prompt_name}` 的技能或下游后端 Prompt")));
     };
 
     let md_bytes = read_skill_file_content(state, &sk.skill_id, "SKILL.md")
@@ -2027,6 +2428,44 @@ async fn handle_resources_list(
             out.push(Value::Object(item));
         }
     }
+
+    if let Ok(ds_res) = list_aggregated_resources(state, true).await {
+        for r in ds_res.into_iter().filter(|r| r.kind == "resource") {
+            let mut item = Map::new();
+            item.insert("uri".to_string(), json!(r.uri));
+            item.insert(
+                "name".to_string(),
+                json!(if r.name.is_empty() {
+                    r.uri.clone()
+                } else {
+                    format!("[{}] {}", r.backend_id, r.name)
+                }),
+            );
+            if include_meta && !r.title.is_empty() {
+                item.insert(
+                    "title".to_string(),
+                    json!(format!("{} · {}", r.backend_display_name, r.title)),
+                );
+            }
+            if !r.description.is_empty() {
+                item.insert(
+                    "description".to_string(),
+                    json!(format!("[{}] {}", r.backend_id, r.description)),
+                );
+            }
+            if !r.mime_type.is_empty() {
+                item.insert("mimeType".to_string(), json!(r.mime_type));
+            }
+            if include_meta {
+                let mut meta = r.meta.as_object().cloned().unwrap_or_default();
+                meta.insert("sourceBackendId".to_string(), json!(r.backend_id));
+                meta.insert("sourceBackendName".to_string(), json!(r.backend_display_name));
+                item.insert("_meta".to_string(), Value::Object(meta));
+            }
+            out.push(Value::Object(item));
+        }
+    }
+
     Ok(out)
 }
 
@@ -2035,45 +2474,48 @@ async fn handle_resources_read(
     uri: &str,
     token: Option<&VerifiedClientToken>,
 ) -> Result<Vec<Value>, (i32, String)> {
-    let Some((skill_id, rel_path)) = parse_skill_uri(uri) else {
-        return Err((-32602, format!("无效的技能资源 URI: `{uri}`")));
-    };
-    let rel = if rel_path.is_empty() {
-        "SKILL.md".to_string()
-    } else {
-        rel_path
-    };
+    if let Some((skill_id, rel_path)) = parse_skill_uri(uri) {
+        let rel = if rel_path.is_empty() {
+            "SKILL.md".to_string()
+        } else {
+            rel_path
+        };
 
-    let Some(sk) = get_skill(state, &skill_id)
-        .await
-        .map_err(|e| (-32603, format!("查询技能失败: {e}")))?
-    else {
-        return Err((-32602, format!("未找到技能 `{skill_id}`")));
-    };
+        if let Some(sk) = get_skill(state, &skill_id)
+            .await
+            .map_err(|e| (-32603, format!("查询技能失败: {e}")))?
+        {
+            if !is_skill_permitted(&sk, token) {
+                return Err((-32602, format!("技能 `{skill_id}` 不存在或无访问权限")));
+            }
 
-    if !is_skill_permitted(&sk, token) {
-        return Err((-32602, format!("技能 `{skill_id}` 不存在或无访问权限")));
+            let bytes = read_skill_file_content(state, &skill_id, &rel)
+                .await
+                .map_err(|e| (-32602, format!("读取资源 `{uri}` 失败: {e}")))?;
+
+            let mime = guess_mime_type(&rel);
+            let content_item = match String::from_utf8(bytes.clone()) {
+                Ok(text) => json!({
+                    "uri": uri,
+                    "mimeType": mime,
+                    "text": text
+                }),
+                Err(_) => json!({
+                    "uri": uri,
+                    "mimeType": mime,
+                    "blob": BASE64_STANDARD.encode(&bytes)
+                }),
+            };
+
+            return Ok(vec![content_item]);
+        }
     }
 
-    let bytes = read_skill_file_content(state, &skill_id, &rel)
-        .await
-        .map_err(|e| (-32602, format!("读取资源 `{uri}` 失败: {e}")))?;
+    if let Some(ds_contents) = route_and_read_downstream_resource(state, uri).await? {
+        return Ok(ds_contents);
+    }
 
-    let mime = guess_mime_type(&rel);
-    let content_item = match String::from_utf8(bytes.clone()) {
-        Ok(text) => json!({
-            "uri": uri,
-            "mimeType": mime,
-            "text": text
-        }),
-        Err(_) => json!({
-            "uri": uri,
-            "mimeType": mime,
-            "blob": BASE64_STANDARD.encode(&bytes)
-        }),
-    };
-
-    Ok(vec![content_item])
+    Err((-32602, format!("未找到资源 URI: `{uri}`")))
 }
 
 async fn handle_resources_directory_read(
