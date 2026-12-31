@@ -163,6 +163,7 @@ export default function BackendsPage() {
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<TestBackendResult | null>(null)
   const [copiedTestError, setCopiedTestError] = useState(false)
+  const [showJsonPreview, setShowJsonPreview] = useState(false)
   const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({})
   const [errorDetailTarget, setErrorDetailTarget] = useState<McpBackend | null>(null)
 
@@ -244,6 +245,7 @@ export default function BackendsPage() {
     setArgsText("")
     setEnvText("")
     setTestResult(null)
+    setShowJsonPreview(false)
     setModalOpen(true)
   }
 
@@ -290,6 +292,7 @@ export default function BackendsPage() {
     setArgsText(b.args.join(" "))
     setEnvText("")
     setTestResult(null)
+    setShowJsonPreview(false)
     setModalOpen(true)
   }
 
@@ -1741,17 +1744,22 @@ export default function BackendsPage() {
         ) : null}
       </GlassDrawer>
 
-      {/* 新增 / 编辑后端弹窗 */}
-      <GlassModal
+      {/* 新增 / 编辑后端侧边抽屉：复杂多分区配置采用宽幅侧滑抽屉，舒展分组、禁止点击遮罩误关 */}
+      <GlassDrawer
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
         closeOnBackdrop={false}
+        zIndexClass="z-[100]"
+        size="xl"
         title={editing ? `编辑 MCP 后端 · ${editing.backend_id}` : "新增下游 MCP 后端"}
-        subtitle="网关将自动发现下游工具、原生指令与附带 Prompt 模板，并按 `{backend_id}_{name}` 无冲突透传前端"
-        size="7xl"
-        height="xl"
+        subtitle="自动发现下游工具、服务端原有 instructions 与附带 Prompt 模板，并按前缀无损透传给前端客户端"
+        badge={
+          <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-200 text-xs">
+            前缀预览: <span className="font-mono">{form.backend_id.trim() || "example"}_*</span>
+          </span>
+        }
         footer={
-          <div className="flex flex-wrap items-center justify-end gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 w-full">
             <GlassButton
               variant="default"
               onClick={handleTestConnection}
@@ -1767,29 +1775,153 @@ export default function BackendsPage() {
                 </>
               )}
             </GlassButton>
-            <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
-              取消
-            </GlassButton>
-            <GlassButton variant="primary" onClick={handleSave} disabled={saving}>
-              {saving ? "保存中..." : "保存后端配置"}
-            </GlassButton>
+            <div className="flex items-center gap-2.5">
+              <GlassButton variant="ghost" onClick={() => setModalOpen(false)}>
+                取消
+              </GlassButton>
+              <GlassButton variant="primary" onClick={handleSave} disabled={saving}>
+                {saving ? "保存中..." : "保存后端配置"}
+              </GlassButton>
+            </div>
           </div>
         }
       >
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-6 space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        <div className="space-y-5">
+          {/* 实时连接测试结果反馈区（触发测试后直接置顶展示） */}
+          {testResult && (
+            <div
+              className={`rounded-2xl border p-4 space-y-2.5 ${
+                testResult.ok
+                  ? "bg-emerald-500/10 border-emerald-500/30"
+                  : "bg-red-500/10 border-red-500/35"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-medium flex-wrap">
+                  {testResult.ok ? (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span className="text-emerald-200 tabular-nums">
+                        握手成功 · {testResult.latency_ms}ms · 发现 {testResult.tool_count} 个工具
+                        {(testResult.prompt_count || 0) > 0
+                          ? ` · ${testResult.prompt_count} 个附带提示模板`
+                          : ""}
+                        {(testResult.remote_skill_count || 0) > 0
+                          ? ` · ${testResult.remote_skill_count} 个附带技能`
+                          : ""}
+                        {(testResult.resource_count || 0) > 0
+                          ? ` · ${testResult.resource_count} 个资源`
+                          : ""}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                      <span className="text-red-200 tabular-nums">
+                        连接测试失败{testResult.latency_ms > 0 ? ` (${testResult.latency_ms}ms)` : ""}
+                      </span>
+                    </>
+                  )}
+                </div>
+                {!testResult.ok && testResult.error && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(testResult.error || "")
+                      setCopiedTestError(true)
+                      setTimeout(() => setCopiedTestError(false), 1800)
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs bg-white/10 hover:bg-white/20 text-white/90 transition-colors cursor-pointer"
+                  >
+                    {copiedTestError ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-300" /> 已复制
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" /> 复制完整报错
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {testResult.ok ? (
+                <div className="space-y-2 text-xs text-emerald-100/85">
+                  {testResult.server_info && (
+                    <p className="text-xs text-emerald-200/85">
+                      服务端标识：<span className="font-mono">{testResult.server_info}</span>（协商协议{" "}
+                      <span className="font-mono">
+                        {testResult.negotiated_protocol || testResult.protocol_version}
+                      </span>
+                      ）
+                    </p>
+                  )}
+                  {testResult.server_instructions && (
+                    <div className="p-2.5 rounded-xl bg-black/25 border border-emerald-500/20 text-xs text-emerald-100/90 whitespace-pre-wrap break-words leading-relaxed">
+                      检测到下游原有指令：{testResult.server_instructions}
+                    </div>
+                  )}
+                  {testResult.sample_prompts && testResult.sample_prompts.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs text-purple-200">检测到附带 Prompt 模板：</span>
+                      {testResult.sample_prompts.map((pName) => (
+                        <span
+                          key={pName}
+                          className="px-2 py-0.5 rounded bg-purple-500/25 text-purple-100 font-mono text-xs"
+                        >
+                          {pName}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {testResult.sample_tools.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {testResult.sample_tools.map((toolName) => (
+                        <span
+                          key={toolName}
+                          className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-mono text-xs"
+                        >
+                          {toolName}
+                        </span>
+                      ))}
+                      {testResult.tool_count > testResult.sample_tools.length && (
+                        <span className="px-2 py-0.5 text-xs text-emerald-200/70 tabular-nums">
+                          +{testResult.tool_count - testResult.sample_tools.length} 更多
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <pre className="text-xs font-mono text-red-200 whitespace-pre-wrap break-all bg-black/30 rounded-xl p-3 max-h-48 overflow-y-auto select-text">
+                  {testResult.error || "未知连接错误"}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {/* 分区一：基础标识与协议连接 */}
+          <div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">1. 基础标识与连接入口</h3>
+              <span className="text-xs text-[var(--text-muted)]">
+                对外工具命名：<span className="font-mono text-white/80">{form.backend_id.trim() || "backend"}_{"{tool_name}"}</span>
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs text-theme mb-1.5">
-                  后端 ID / 工具前缀 (<span className="font-mono">backend_id</span>)
+                  后端唯一标识 / 工具前缀 (<span className="font-mono">backend_id</span>)
                 </label>
                 <GlassInput
-                  placeholder="如：github / filesystem / fetch"
+                  placeholder="如：github / har / cloud-harness"
                   value={form.backend_id}
                   onChange={(e) => setForm({ ...form, backend_id: e.target.value.toLowerCase() })}
                 />
                 {editing && form.backend_id.trim() !== editing.backend_id && (
-                  <p className="mt-1 text-[11px] text-amber-300/90">
+                  <p className="mt-1.5 text-xs text-amber-300/90">
                     保存后将把前缀由 <code className="font-mono">{editing.backend_id}_</code> 迁移为{" "}
                     <code className="font-mono">{form.backend_id.trim() || "?"}_</code>
                   </p>
@@ -1798,55 +1930,14 @@ export default function BackendsPage() {
               <div>
                 <label className="block text-xs text-theme mb-1.5">显示名称</label>
                 <GlassInput
-                  placeholder="如：GitHub 官方 MCP 服务"
+                  placeholder="如：隔离研发工作区 (Cloud Harness)"
                   value={form.display_name}
                   onChange={(e) => setForm({ ...form, display_name: e.target.value })}
                 />
               </div>
             </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
-                  后端服务简介（管理台列表展示）
-                </label>
-                <GlassInput
-                  placeholder="如：HAR 抓包流量逆向分析服务（SQLite 缓存 · 17 个逆向工具）"
-                  value={form.description}
-                  onChange={(e) => setForm({ ...form, description: e.target.value })}
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-theme mb-1.5">
-                  网关补充 AI 路由提示词（与下游原生指令一同汇总进网关 <span className="font-mono">initialize.instructions</span>）
-                </label>
-                <GlassTextarea
-                  rows={2}
-                  placeholder="告诉 AI 何时应优先使用此后端的工具集，或何时应改用其他技能/工具..."
-                  value={form.usage_hint || ""}
-                  onChange={(e) => setForm({ ...form, usage_hint: e.target.value })}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-emerald-500/[0.06] border border-emerald-500/20">
-                <div className="space-y-0.5 min-w-0">
-                  <span className="text-xs font-medium text-white block">
-                    自动透传后端附带技能提示与原生介绍（推荐开启）
-                  </span>
-                  <span className="text-[11px] text-[var(--text-muted)] block">
-                    将该后端握手返回的原生 <span className="font-mono">instructions</span>、附带 <span className="font-mono">prompts</span> 模板与资源完整透传给前端客户端
-                  </span>
-                </div>
-                <GlassSwitch
-                  compact
-                  checked={form.passthrough_instructions !== false}
-                  onCheckedChange={(checked) =>
-                    setForm({ ...form, passthrough_instructions: checked })
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs text-theme mb-1.5">接入协议类型</label>
                 <GlassSelect
@@ -1858,8 +1949,7 @@ export default function BackendsPage() {
                     {
                       value: "http",
                       label: "远程 Streamable HTTP MCP",
-                      description:
-                        "支持 2025-03-26 ~ 2026-07-28（自动模式下可自适应探测 HTTP+SSE）",
+                      description: "支持 2025-03-26 ~ 2026-07-28（自动模式下可自适应探测 HTTP+SSE）",
                     },
                     {
                       value: "sse",
@@ -1883,8 +1973,7 @@ export default function BackendsPage() {
                     {
                       value: "auto",
                       label: "自动握手协商 (推荐 · 自适应下游版本)",
-                      description:
-                        "按服务端 initialize / discover 响应自动采纳最新协议与附带技能扩展",
+                      description: "按服务端 initialize / discover 响应自动采纳协议及附带技能扩展",
                     },
                     { value: "2026-07-28", label: "固定 2026-07-28 (Streamable HTTP)" },
                     { value: "2025-11-25", label: "固定 2025-11-25 (含 Extensions 能力)" },
@@ -1897,178 +1986,178 @@ export default function BackendsPage() {
             </div>
 
             {form.transport_type === "http" || form.transport_type === "sse" ? (
-              <div className="space-y-3.5">
-                <div>
-                  <label className="block text-xs text-theme mb-1.5">HTTP MCP Endpoint URL</label>
-                  <GlassInput
-                    placeholder="http://127.0.0.1:3001/mcp"
-                    value={form.endpoint_url}
-                    onChange={(e) => setForm({ ...form, endpoint_url: e.target.value })}
-                  />
-                </div>
-
-                <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3.5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-theme shrink-0" />
-                      <span className="text-xs font-medium text-white">
-                        HTTP 请求头与鉴权预设
-                      </span>
-                      <span className="text-[11px] text-[var(--text-muted)]">
-                        （AES-256-GCM 加密存储）
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {AUTH_HEADER_PRESETS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => addHeaderPreset(preset.id)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-white/[0.06] hover:bg-[rgba(var(--theme-primary-rgb),0.2)] text-[var(--text-secondary)] hover:text-white border border-white/[0.08] transition-colors"
-                        >
-                          <Plus className="w-3 h-3" />
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {editing &&
-                    ((editing.custom_header_keys && editing.custom_header_keys.length > 0) ||
-                      editing.has_auth_header) && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-200">
-                        <span>
-                          当前已加密绑定：
-                          <code className="font-mono ml-1">
-                            {(editing.custom_header_keys && editing.custom_header_keys.length > 0
-                              ? editing.custom_header_keys
-                              : ["Authorization"]
-                            ).join(", ")}
-                          </code>
-                          （未填写新密钥时自动保留原值）
-                        </span>
-                        <label className="inline-flex items-center gap-1.5 cursor-pointer text-amber-200 shrink-0">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(form.clear_custom_headers)}
-                            onChange={(e) =>
-                              setForm({ ...form, clear_custom_headers: e.target.checked })
-                            }
-                            className="rounded border-white/20"
-                          />
-                          清空已有请求头
-                        </label>
-                      </div>
-                    )}
-
-                  {!form.clear_custom_headers && (
-                    <div className="space-y-2">
-                      {headerRows.length === 0 ? (
-                        <p className="text-xs text-[var(--text-muted)] py-2 text-center">
-                          未配置自定义请求头，可点击上方预设按钮添加 Bearer / X-API-Key 等鉴权头
-                        </p>
-                      ) : (
-                        headerRows.map((row) => (
-                          <div
-                            key={row.id}
-                            className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
-                          >
-                            <div className="sm:col-span-4">
-                              <GlassInput
-                                placeholder="Header 名称，如 Authorization"
-                                value={row.key}
-                                onChange={(e) => updateHeaderRow(row.id, { key: e.target.value })}
-                                className="font-mono text-xs h-9"
-                              />
-                            </div>
-                            <div className="sm:col-span-7 relative">
-                              <GlassInput
-                                type={row.secret && !row.revealed ? "password" : "text"}
-                                placeholder={
-                                  row.key.toLowerCase() === "authorization"
-                                    ? "Bearer <在此输入密钥>"
-                                    : "输入请求头值或 API Key"
-                                }
-                                value={row.value}
-                                onChange={(e) =>
-                                  updateHeaderRow(row.id, { value: e.target.value })
-                                }
-                                className="font-mono text-xs h-9 pr-9"
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateHeaderRow(row.id, { revealed: !row.revealed })
-                                }
-                                title={row.revealed ? "隐藏密钥" : "显示明文"}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-[var(--text-muted)] hover:text-white transition-colors"
-                              >
-                                {row.secret && !row.revealed ? (
-                                  <Eye className="w-3.5 h-3.5" />
-                                ) : (
-                                  <EyeOff className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
-                            <div className="sm:col-span-1 flex justify-end">
-                              <button
-                                type="button"
-                                onClick={() => removeHeaderRow(row.id)}
-                                title="移除此请求头"
-                                className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-300 hover:bg-red-500/15 transition-colors"
-                              >
-                                <X className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </div>
-                        ))
-                      )}
-                      <p className="text-[11px] text-[var(--text-muted)]">
-                        提示：默认已预填 <code className="font-mono text-white/80">Bearer </code>
-                        （含尾部空格），直接在其后粘贴密钥即可；若不需要鉴权可留空或点击右侧 × 移除。
-                      </p>
-                    </div>
-                  )}
-                </div>
+              <div>
+                <label className="block text-xs text-theme mb-1.5">HTTP / SSE MCP Endpoint URL</label>
+                <GlassInput
+                  placeholder="https://example.com/mcp 或 http://127.0.0.1:3001/mcp"
+                  value={form.endpoint_url}
+                  onChange={(e) => setForm({ ...form, endpoint_url: e.target.value })}
+                  className="font-mono text-xs"
+                />
               </div>
             ) : (
-              <div className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs text-theme mb-1.5">启动命令</label>
-                    <GlassInput
-                      placeholder="npx 或 python3"
-                      value={form.command}
-                      onChange={(e) => setForm({ ...form, command: e.target.value })}
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs text-theme mb-1.5">命令参数（空格分隔）</label>
-                    <GlassInput
-                      placeholder="-y @modelcontextprotocol/server-memory"
-                      value={argsText}
-                      onChange={(e) => setArgsText(e.target.value)}
-                    />
-                  </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
+                <div className="sm:col-span-4">
+                  <label className="block text-xs text-theme mb-1.5">启动命令</label>
+                  <GlassInput
+                    placeholder="/usr/local/bin/har-mcp 或 npx"
+                    value={form.command}
+                    onChange={(e) => setForm({ ...form, command: e.target.value })}
+                    className="font-mono text-xs"
+                  />
                 </div>
-                <div>
-                  <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
-                    加密环境变量（每行一个 <span className="font-mono">KEY=VALUE</span>，不明文落盘或进入导出包）
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={envText}
-                    onChange={(e) => setEnvText(e.target.value)}
-                    placeholder="API_KEY=xxx"
-                    className="w-full px-3.5 py-2 rounded-xl glass-input text-xs font-mono text-white"
+                <div className="sm:col-span-8">
+                  <label className="block text-xs text-theme mb-1.5">命令参数（空格分隔）</label>
+                  <GlassInput
+                    placeholder="-y @modelcontextprotocol/server-memory"
+                    value={argsText}
+                    onChange={(e) => setArgsText(e.target.value)}
+                    className="font-mono text-xs"
                   />
                 </div>
               </div>
             )}
+          </div>
 
-            <div className="grid grid-cols-3 gap-3">
+          {/* 分区二：鉴权凭证与运行隔离参数 */}
+          <div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-theme shrink-0" />
+                <h3 className="text-sm font-semibold text-white">
+                  2. {form.transport_type === "stdio" ? "加密环境变量与并发隔离" : "HTTP 请求头鉴权与并发隔离"}
+                </h3>
+                <span className="text-xs text-[var(--text-muted)]">（AES-256-GCM 加密落盘）</span>
+              </div>
+
+              {(form.transport_type === "http" || form.transport_type === "sse") && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {AUTH_HEADER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => addHeaderPreset(preset.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs bg-white/[0.06] hover:bg-[rgba(var(--theme-primary-rgb),0.2)] text-[var(--text-secondary)] hover:text-white border border-white/[0.08] transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {form.transport_type === "http" || form.transport_type === "sse" ? (
+              <div className="space-y-3">
+                {editing &&
+                  ((editing.custom_header_keys && editing.custom_header_keys.length > 0) ||
+                    editing.has_auth_header) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-200">
+                      <span>
+                        已加密绑定请求头：
+                        <code className="font-mono ml-1">
+                          {(editing.custom_header_keys && editing.custom_header_keys.length > 0
+                            ? editing.custom_header_keys
+                            : ["Authorization"]
+                          ).join(", ")}
+                        </code>
+                        （留空不填新值时自动保留原凭证）
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer text-amber-200 shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(form.clear_custom_headers)}
+                          onChange={(e) =>
+                            setForm({ ...form, clear_custom_headers: e.target.checked })
+                          }
+                          className="rounded border-white/20"
+                        />
+                        清空已有请求头
+                      </label>
+                    </div>
+                  )}
+
+                {!form.clear_custom_headers && (
+                  <div className="space-y-2.5">
+                    {headerRows.length === 0 ? (
+                      <p className="text-xs text-[var(--text-muted)] py-3 text-center rounded-xl border border-dashed border-white/[0.08]">
+                        无需鉴权可保持为空，或点击右上角预设按钮添加 Bearer / X-API-Key 请求头
+                      </p>
+                    ) : (
+                      headerRows.map((row) => (
+                        <div
+                          key={row.id}
+                          className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center"
+                        >
+                          <div className="sm:col-span-4">
+                            <GlassInput
+                              placeholder="Header 名称，如 Authorization"
+                              value={row.key}
+                              onChange={(e) => updateHeaderRow(row.id, { key: e.target.value })}
+                              className="font-mono text-xs h-9"
+                            />
+                          </div>
+                          <div className="sm:col-span-7 relative">
+                            <GlassInput
+                              type={row.secret && !row.revealed ? "password" : "text"}
+                              placeholder={
+                                row.key.toLowerCase() === "authorization"
+                                  ? "Bearer <在此粘贴密钥，留空则不发送>"
+                                  : "输入请求头值或 API Key"
+                              }
+                              value={row.value}
+                              onChange={(e) => updateHeaderRow(row.id, { value: e.target.value })}
+                              className="font-mono text-xs h-9 pr-9"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => updateHeaderRow(row.id, { revealed: !row.revealed })}
+                              title={row.revealed ? "隐藏密钥" : "显示明文"}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-[var(--text-muted)] hover:text-white transition-colors"
+                            >
+                              {row.secret && !row.revealed ? (
+                                <Eye className="w-3.5 h-3.5" />
+                              ) : (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                          <div className="sm:col-span-1 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => removeHeaderRow(row.id)}
+                              title="移除此请求头"
+                              className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-300 hover:bg-red-500/15 transition-colors cursor-pointer"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
               <div>
-                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">超时 (ms)</label>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                  进程加密环境变量（每行一个 <span className="font-mono">KEY=VALUE</span>，可选）
+                </label>
+                <textarea
+                  rows={3}
+                  value={envText}
+                  onChange={(e) => setEnvText(e.target.value)}
+                  placeholder="API_KEY=xxx"
+                  className="w-full px-3.5 py-2.5 rounded-xl glass-input text-xs font-mono text-white"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-white/[0.06]">
+              <div>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                  请求超时 (ms)
+                </label>
                 <GlassInput
                   type="number"
                   value={form.timeout_ms}
@@ -2078,7 +2167,9 @@ export default function BackendsPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">最大并发</label>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                  最大并发上限
+                </label>
                 <GlassInput
                   type="number"
                   value={form.concurrency_limit}
@@ -2088,7 +2179,9 @@ export default function BackendsPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">重试次数</label>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                  失败重试次数
+                </label>
                 <GlassInput
                   type="number"
                   value={form.max_retries}
@@ -2098,161 +2191,105 @@ export default function BackendsPage() {
             </div>
           </div>
 
-          <div className="lg:col-span-6 space-y-3.5 min-w-0">
-            {testResult && (
-              <div
-                className={`rounded-xl border p-3.5 space-y-2 ${
-                  testResult.ok
-                    ? "bg-emerald-500/10 border-emerald-500/30"
-                    : "bg-red-500/10 border-red-500/35"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-medium flex-wrap">
-                    {testResult.ok ? (
-                      <>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <span className="text-emerald-200 tabular-nums">
-                          握手成功 · {testResult.latency_ms}ms · {testResult.tool_count} 个工具
-                          {(testResult.prompt_count || 0) > 0
-                            ? ` · ${testResult.prompt_count} 个提示模板`
-                            : ""}
-                          {(testResult.remote_skill_count || 0) > 0
-                            ? ` · ${testResult.remote_skill_count} 个附带技能`
-                            : ""}
-                          {(testResult.resource_count || 0) > 0
-                            ? ` · ${testResult.resource_count} 个资源`
-                            : ""}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                        <span className="text-red-200 tabular-nums">
-                          连接测试失败{testResult.latency_ms > 0 ? ` (${testResult.latency_ms}ms)` : ""}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  {!testResult.ok && testResult.error && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(testResult.error || "")
-                        setCopiedTestError(true)
-                        setTimeout(() => setCopiedTestError(false), 1800)
-                      }}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-white/10 hover:bg-white/20 text-white/90 transition-colors cursor-pointer"
-                    >
-                      {copiedTestError ? (
-                        <>
-                          <Check className="w-3 h-3 text-emerald-300" /> 已复制
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3 h-3" /> 复制完整报错
-                        </>
-                      )}
-                    </button>
+          {/* 分区三：原有技能提示无损透传与可选描述 */}
+          <div className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-white">3. 下游原有技能提示透传与备注（可选）</h3>
+
+            <div className="flex items-center justify-between gap-4 px-4 py-3 rounded-xl bg-emerald-500/[0.06] border border-emerald-500/20">
+              <div className="space-y-0.5 min-w-0">
+                <span className="text-xs font-medium text-white block">
+                  自动透传该后端原有的原生指令与多个附带 Prompt 模板（默认开启）
+                </span>
+                <span className="text-xs text-[var(--text-muted)] block leading-relaxed">
+                  开启后无需手动填写提示词，网关自动将下游服务端自带的 <span className="font-mono">initialize.instructions</span>、多个 <span className="font-mono">prompts/list</span> 模板及远端技能原样透传给前端客户端
+                </span>
+              </div>
+              <GlassSwitch
+                compact
+                checked={form.passthrough_instructions !== false}
+                onCheckedChange={(checked) =>
+                  setForm({ ...form, passthrough_instructions: checked })
+                }
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-4">
+              <div>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                  后端服务简介（仅用于管理台列表展示，可选）
+                </label>
+                <GlassInput
+                  placeholder="如：HAR 抓包流量逆向分析服务"
+                  value={form.description}
+                  onChange={(e) => setForm({ ...form, description: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-tertiary)] mb-1.5">
+                  网关额外补充路由提示（可选，仅在需要额外约定多后端分工时填写；留空不影响下游原有提示词透传）
+                </label>
+                <GlassTextarea
+                  rows={2}
+                  placeholder="可选：例如提醒 AI 何时优先使用此后端、何时改用其他技能..."
+                  value={form.usage_hint || ""}
+                  onChange={(e) => setForm({ ...form, usage_hint: e.target.value })}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 底部按需折叠的路由配置 JSON 预览，默认收起保持界面清爽 */}
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.015]">
+            <button
+              type="button"
+              onClick={() => setShowJsonPreview((v) => !v)}
+              className="w-full px-4 py-2.5 flex items-center justify-between text-xs text-[var(--text-tertiary)] hover:text-white transition-colors cursor-pointer"
+            >
+              <span>查看底层命名空间与路由配置 JSON 预览</span>
+              {showJsonPreview ? (
+                <ChevronDown className="w-4 h-4" />
+              ) : (
+                <ChevronRight className="w-4 h-4" />
+              )}
+            </button>
+            {showJsonPreview && (
+              <div className="px-4 pb-4">
+                <CodeViewer
+                  language="json"
+                  filename="namespace-preview.json"
+                  maxHeight="280px"
+                  defaultWrap={false}
+                  code={JSON.stringify(
+                    {
+                      backend_id: form.backend_id || "example",
+                      transport: form.transport_type,
+                      protocol_negotiation: form.protocol_version,
+                      passthrough_instructions: form.passthrough_instructions !== false,
+                      endpoint:
+                        form.transport_type === "http" || form.transport_type === "sse"
+                          ? form.endpoint_url || "http://127.0.0.1:3001/mcp"
+                          : `${form.command || "npx"} ${argsText}`.trim(),
+                      ...(form.transport_type === "http" || form.transport_type === "sse"
+                        ? { request_headers: previewHeaders }
+                        : {}),
+                      namespace_rule: {
+                        tools: `${form.backend_id || "example"}_{original_tool_name}`,
+                        prompts: `${form.backend_id || "example"}_{original_prompt_name}`,
+                        native_instructions:
+                          form.passthrough_instructions !== false
+                            ? "原样透传下游原生 instructions 并自动对齐裸工具前缀"
+                            : "已关闭透传",
+                      },
+                    },
+                    null,
+                    2
                   )}
-                </div>
-                {testResult.ok ? (
-                  <div className="space-y-2 text-xs text-emerald-100/85">
-                    {testResult.server_info && (
-                      <p className="text-[11px] text-emerald-200/80">
-                        服务端信息：<span className="font-mono">{testResult.server_info}</span>（协商协议{" "}
-                        <span className="font-mono">
-                          {testResult.negotiated_protocol || testResult.protocol_version}
-                        </span>
-                        ）
-                      </p>
-                    )}
-                    {testResult.server_instructions && (
-                      <div className="p-2 rounded-lg bg-black/25 border border-emerald-500/20 text-[11px] text-emerald-100/90 whitespace-pre-wrap break-words">
-                        附带原生指令：{testResult.server_instructions}
-                      </div>
-                    )}
-                    {testResult.sample_prompts && testResult.sample_prompts.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-purple-200">附带 Prompt：</span>
-                        {testResult.sample_prompts.map((pName) => (
-                          <span
-                            key={pName}
-                            className="px-2 py-0.5 rounded bg-purple-500/25 text-purple-100 font-mono text-[11px]"
-                          >
-                            {pName}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {testResult.sample_tools.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {testResult.sample_tools.map((toolName) => (
-                          <span
-                            key={toolName}
-                            className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-mono text-[11px]"
-                          >
-                            {toolName}
-                          </span>
-                        ))}
-                        {testResult.tool_count > testResult.sample_tools.length && (
-                          <span className="px-2 py-0.5 text-[11px] text-emerald-200/70 tabular-nums">
-                            +{testResult.tool_count - testResult.sample_tools.length} 更多
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <pre className="text-xs font-mono text-red-200 whitespace-pre-wrap break-all bg-black/30 rounded-lg p-2.5 max-h-48 overflow-y-auto select-text">
-                    {testResult.error || "未知连接错误"}
-                  </pre>
-                )}
+                />
               </div>
             )}
-
-            <p className="text-xs font-medium text-[var(--text-secondary)]">
-              实时工具与附带技能提示命名空间映射预览
-            </p>
-            <CodeViewer
-              language="json"
-              filename="namespace-preview.json"
-              maxHeight="480px"
-              defaultWrap={false}
-              code={JSON.stringify(
-                {
-                  backend_id: form.backend_id || "example",
-                  transport: form.transport_type,
-                  protocol_negotiation: form.protocol_version,
-                  passthrough_instructions: form.passthrough_instructions !== false,
-                  endpoint:
-                    form.transport_type === "http" || form.transport_type === "sse"
-                      ? form.endpoint_url || "http://127.0.0.1:3001/mcp"
-                      : `${form.command || "npx"} ${argsText}`.trim(),
-                  ...(form.transport_type === "http" || form.transport_type === "sse"
-                    ? { request_headers: previewHeaders }
-                    : {}),
-                  namespace_rule: {
-                    tools: `${form.backend_id || "example"}_{original_tool_name}`,
-                    prompts: `${form.backend_id || "example"}_{original_prompt_name}`,
-                    native_instructions:
-                      form.passthrough_instructions !== false
-                        ? "自动重写裸工具引用并汇总进网关 initialize.instructions"
-                        : "已关闭透传",
-                  },
-                  fault_isolation: {
-                    timeout_ms: form.timeout_ms,
-                    max_concurrency: form.concurrency_limit,
-                    secrets_encrypted: "AES-256-GCM (enc:v1)",
-                  },
-                },
-                null,
-                2
-              )}
-            />
           </div>
         </div>
-      </GlassModal>
+      </GlassDrawer>
 
       {/* 删除前客户端影响预览弹窗 */}
       <GlassModal

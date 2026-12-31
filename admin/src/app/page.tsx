@@ -516,15 +516,15 @@ export default function DashboardPage() {
                   暂无 MCP 工具调用记录，可通过 `/mcp` 客户端或「工具总览」发起调用测试
                 </div>
               ) : (
-                <div className="h-full overflow-y-auto overflow-x-hidden pr-1.5">
+                <div className="h-full overflow-y-auto overflow-x-hidden pr-1">
                   <table className="w-full table-fixed text-xs">
                     <thead className="sticky top-0 z-10 bg-[#13151e]/95 backdrop-blur-sm">
                       <tr className="text-[var(--text-tertiary)] border-b border-white/[0.08]">
-                        <th className="text-left py-2.5 pl-2.5 pr-3 w-[33%]">网关工具名</th>
+                        <th className="text-left py-2.5 pl-3 pr-3 w-[37%]">网关工具名</th>
                         <th className="text-left py-2.5 px-2.5 w-[15%]">目标后端</th>
-                        <th className="text-left py-2.5 px-2.5 w-[17%]">客户端</th>
-                        <th className="text-left py-2.5 px-2.5 w-[19%]">状态 / 延迟</th>
-                        <th className="text-right py-2.5 pl-2 pr-3.5 w-[16%]">时间</th>
+                        <th className="text-left py-2.5 px-2.5 w-[20%]">客户端</th>
+                        <th className="text-center py-2.5 px-2 w-[14%]">状态 / 延迟</th>
+                        <th className="text-center py-2.5 px-2 w-[14%]">时间</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -534,7 +534,7 @@ export default function DashboardPage() {
                           onClick={() => openCallDetail(c)}
                           className="border-b border-white/[0.05] hover:bg-white/[0.04] cursor-pointer transition-colors"
                         >
-                          <td className="py-2.5 pl-2.5 pr-3 font-mono text-sky-300 truncate">
+                          <td className="py-2.5 pl-3 pr-3 font-mono text-sky-300 truncate">
                             {c.gateway_tool_name}
                           </td>
                           <td className="py-2.5 px-2.5 font-mono text-white/80 truncate">
@@ -543,8 +543,8 @@ export default function DashboardPage() {
                           <td className="py-2.5 px-2.5 text-[var(--text-tertiary)] truncate">
                             {c.client_name}
                           </td>
-                          <td className="py-2.5 px-2.5 text-left whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
+                          <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center justify-center gap-1.5">
                               <span
                                 className={`inline-flex items-center justify-center min-w-[36px] px-1.5 py-0.5 rounded text-[11px] font-medium leading-none ${
                                   c.status === "ok"
@@ -554,12 +554,12 @@ export default function DashboardPage() {
                               >
                                 {c.status}
                               </span>
-                              <span className="text-[var(--text-muted)] font-mono tabular-nums">
+                              <span className="inline-block w-[48px] text-left text-[var(--text-muted)] font-mono tabular-nums">
                                 {c.latency_ms}ms
                               </span>
                             </div>
                           </td>
-                          <td className="py-2.5 pl-2 pr-3.5 text-right text-[var(--text-muted)] font-mono tabular-nums whitespace-nowrap">
+                          <td className="py-2.5 px-2 text-center text-[var(--text-muted)] font-mono tabular-nums whitespace-nowrap">
                             {formatShanghaiTime(c.created_at)}
                           </td>
                         </tr>

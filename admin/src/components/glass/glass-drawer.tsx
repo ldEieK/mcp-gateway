@@ -12,6 +12,9 @@ interface GlassDrawerProps {
   badge?: ReactNode
   footer?: ReactNode
   size?: "md" | "lg" | "xl"
+  closeOnBackdrop?: boolean
+  closeOnEscape?: boolean
+  zIndexClass?: string
   children: ReactNode
 }
 
@@ -31,6 +34,9 @@ export function GlassDrawer({
   badge,
   footer,
   size = "lg",
+  closeOnBackdrop = true,
+  closeOnEscape = true,
+  zIndexClass = "z-[95]",
   children,
 }: GlassDrawerProps) {
   const [mounted, setMounted] = useState(isOpen)
@@ -63,24 +69,24 @@ export function GlassDrawer({
   }, [isOpen])
 
   useEffect(() => {
-    if (!isOpen) return
+    if (!isOpen || !closeOnEscape) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose()
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [isOpen, onClose])
+  }, [isOpen, closeOnEscape, onClose])
 
   if (!mounted) return null
 
   return (
-    <div className="fixed inset-0 z-[95] flex justify-end overflow-hidden">
+    <div className={cn("fixed inset-0 flex justify-end overflow-hidden", zIndexClass)}>
       <div
         className={cn(
           "absolute inset-0 bg-black/65 backdrop-blur-sm transition-opacity duration-200 ease-out",
           visible ? "opacity-100" : "opacity-0 pointer-events-none"
         )}
-        onClick={onClose}
+        onClick={closeOnBackdrop ? onClose : undefined}
       />
 
       <div
