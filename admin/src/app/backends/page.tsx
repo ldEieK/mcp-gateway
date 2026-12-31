@@ -1472,7 +1472,7 @@ export default function BackendsPage() {
                             </div>
                             {loadedContent && (
                               <CodeViewer
-                                language="markdown"
+                                language="text"
                                 filename={`${sk.name}-SKILL.md`}
                                 maxHeight="360px"
                                 defaultWrap
@@ -1498,7 +1498,7 @@ export default function BackendsPage() {
                   </div>
                   {detailData.effective_passthrough_block ? (
                     <CodeViewer
-                      language="markdown"
+                      language="text"
                       filename={`${detailData.backend.backend_id}-passthrough.md`}
                       maxHeight="260px"
                       defaultWrap
@@ -1682,7 +1682,7 @@ export default function BackendsPage() {
                         </div>
                         {loaded && (
                           <CodeViewer
-                            language={r.mime_type.includes("html") ? "html" : "text"}
+                            language={r.mime_type.includes("json") ? "json" : "text"}
                             filename={r.name || "resource"}
                             maxHeight="300px"
                             defaultWrap
